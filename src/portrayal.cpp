@@ -1,0 +1,546 @@
+#include "portrayal.hpp"
+
+#include "chart1_instructions.hpp"
+#include "download.hpp"
+#include "portrayal_bundle.hpp"
+
+#include <archive.h>
+#include <archive_entry.h>
+#include <cairo.h>
+#include <librsvg/rsvg.h>
+#include <openssl/evp.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cerrno>
+#include <cmath>
+#include <fstream>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <system_error>
+
+#include <unistd.h>
+
+namespace chart {
+namespace {
+
+constexpr int atlas_width = 2048;
+constexpr int atlas_height_limit = 2048;
+constexpr int raster_pixels_per_mm = 8;
+constexpr int gutter = 2;
+constexpr std::size_t pixel_limit = atlas_width * atlas_height_limit * 4U;
+constexpr std::size_t archive_limit = 4U * 1024U * 1024U;
+constexpr std::size_t sha256_bytes = 32;
+constexpr std::size_t official_symbol_count = 725;
+constexpr std::size_t atlas_entry_count = official_symbol_count + 94 + 5;
+constexpr std::string_view bundle_name = "Signed101_PC_2.1.0.zip";
+constexpr std::string_view inner_archive = "S-101/CATALOGUES/101_PC_2.1.0.zip";
+constexpr std::string_view catalogue_prefix = "S-101_Portrayal-Catalogue-2.1.0/PortrayalCatalog/";
+
+using Bytes = std::vector<std::uint8_t>;
+using Entries = std::unordered_map<std::string, std::string>;
+using Archive = std::unique_ptr<archive, decltype(&archive_read_free)>;
+using Svg = std::unique_ptr<RsvgHandle, decltype(&g_object_unref)>;
+using Surface = std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)>;
+using Cairo = std::unique_ptr<cairo_t, decltype(&cairo_destroy)>;
+
+Bytes read_bytes(const std::filesystem::path& path, std::size_t limit) {
+    const auto size = std::filesystem::file_size(path);
+    if (size > limit) {
+        throw std::runtime_error("File exceeds size limit: " + path.string());
+    }
+    Bytes content(static_cast<std::size_t>(size));
+    std::ifstream file(path, std::ios::binary);
+    file.read(reinterpret_cast<char*>(content.data()), static_cast<std::streamsize>(size));
+    if (!file || file.peek() != std::char_traits<char>::eof()) {
+        throw std::runtime_error("Cannot read file: " + path.string());
+    }
+    return content;
+}
+
+std::array<std::uint8_t, sha256_bytes> sha256(std::span<const std::uint8_t> bytes) {
+    std::array<std::uint8_t, sha256_bytes> digest{};
+    unsigned int size = 0;
+    if (EVP_Digest(bytes.data(), bytes.size(), digest.data(), &size, EVP_sha256(), nullptr) != 1 ||
+        size != digest.size()) {
+        throw std::runtime_error("Cannot compute SHA-256");
+    }
+    return digest;
+}
+
+std::string hex_digest(std::span<const std::uint8_t> digest) {
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string actual;
+    actual.reserve(digest.size() * 2U);
+    for (const auto value : digest) {
+        actual += hex[value >> 4U];
+        actual += hex[value & 15U];
+    }
+    return actual;
+}
+
+Bytes verified_archive(const std::filesystem::path& path) {
+    auto bytes = read_bytes(path, archive_limit);
+    if (hex_digest(sha256(bytes)) != portrayal_catalogue_sha256) {
+        throw std::runtime_error("IHO S-101 catalogue SHA-256 mismatch: " + path.string());
+    }
+    return bytes;
+}
+
+template <typename Select>
+Entries read_zip(std::span<const std::uint8_t> bytes, Select select) {
+    Archive file(archive_read_new(), &archive_read_free);
+    if (!file || archive_read_support_format_zip(file.get()) != ARCHIVE_OK ||
+        archive_read_open_memory(file.get(), bytes.data(), bytes.size()) != ARCHIVE_OK) {
+        throw std::runtime_error("Cannot open IHO catalogue ZIP");
+    }
+
+    Entries files;
+    std::size_t expanded = 0;
+    archive_entry* entry = nullptr;
+    for (;;) {
+        const auto status = archive_read_next_header(file.get(), &entry);
+        if (status == ARCHIVE_EOF) {
+            break;
+        }
+        if (status != ARCHIVE_OK) {
+            throw std::runtime_error("Cannot read IHO catalogue ZIP directory");
+        }
+        const auto* path = archive_entry_pathname(entry);
+        if (archive_entry_filetype(entry) != AE_IFREG || path == nullptr) {
+            continue;
+        }
+        std::string name(path);
+        std::ranges::replace(name, '\\', '/');
+        if (!select(name)) {
+            continue;
+        }
+
+        const auto size = archive_entry_size(entry);
+        if (size <= 0 || static_cast<std::size_t>(size) > archive_limit - expanded) {
+            throw std::runtime_error("Invalid entry size in IHO catalogue ZIP: " + name);
+        }
+        std::string content(static_cast<std::size_t>(size), '\0');
+        for (std::size_t consumed = 0; consumed < content.size();) {
+            const auto count = archive_read_data(file.get(), content.data() + consumed,
+                                                 content.size() - consumed);
+            if (count <= 0) {
+                throw std::runtime_error("Cannot read IHO catalogue ZIP entry: " + name);
+            }
+            consumed += static_cast<std::size_t>(count);
+        }
+        expanded += content.size();
+        if (!files.emplace(std::move(name), std::move(content)).second) {
+            throw std::runtime_error("Duplicate file in IHO catalogue ZIP");
+        }
+    }
+    return files;
+}
+
+template <typename Select>
+Entries read_catalogue(std::span<const std::uint8_t> bytes, Select select) {
+    const auto outer = read_zip(bytes, [](auto name) { return name == inner_archive; });
+    const auto iterator = outer.find(std::string(inner_archive));
+    if (iterator == outer.end()) {
+        throw std::runtime_error("Official signed IHO catalogue ZIP lacks its portrayal catalogue");
+    }
+    const auto& nested = iterator->second;
+    return read_zip(std::span(reinterpret_cast<const std::uint8_t*>(nested.data()), nested.size()),
+                    select);
+}
+
+class TemporaryFile {
+public:
+    explicit TemporaryFile(const std::filesystem::path& destination) {
+        auto filename = destination.string() + ".XXXXXX";
+        const int file = mkstemp(filename.data());
+        if (file < 0) {
+            throw std::system_error(errno, std::generic_category(), "Create " + filename);
+        }
+        path = std::move(filename);
+        close(file);
+    }
+
+    ~TemporaryFile() {
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+
+    TemporaryFile(const TemporaryFile&) = delete;
+    TemporaryFile& operator=(const TemporaryFile&) = delete;
+
+    std::filesystem::path path;
+};
+
+void save_bytes(const std::filesystem::path& path, std::span<const std::uint8_t> bytes) {
+    const TemporaryFile temporary(path);
+    std::ofstream file(temporary.path, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    file.close();
+    if (!file) {
+        throw std::runtime_error("Cannot write IHO symbol cache: " + path.string());
+    }
+    std::filesystem::rename(temporary.path, path);
+}
+
+void check_svg_error(GError* error, std::string_view symbol) {
+    const std::unique_ptr<GError, decltype(&g_error_free)> info(error, &g_error_free);
+    throw std::runtime_error("Cannot render SVG " + std::string(symbol) + ": " +
+                             (info ? info->message : "unknown librsvg error"));
+}
+
+struct Raster {
+    std::string name;
+    int width;
+    int height;
+    float anchor_x;
+    float anchor_y;
+    Bytes pixels;
+};
+
+void extend_transparent_colors(Raster& raster) {
+    // Keep interpolated sprite edges from picking up black from transparent texels.
+    const int row_bytes = raster.width * 4;
+    for (int y = 0; y < raster.height; ++y) {
+        for (int x = 0; x < raster.width; ++x) {
+            auto* pixel = raster.pixels.data() + y * row_bytes + x * 4;
+            if (pixel[3] != 0) {
+                continue;
+            }
+            const std::uint8_t* nearest = nullptr;
+            int distance = gutter * gutter + 1;
+            for (int yy = std::max(0, y - gutter); yy <= std::min(raster.height - 1, y + gutter); ++yy) {
+                for (int xx = std::max(0, x - gutter); xx <= std::min(raster.width - 1, x + gutter); ++xx) {
+                    const auto* neighbor = raster.pixels.data() + yy * row_bytes + xx * 4;
+                    const auto candidate = (yy - y) * (yy - y) + (xx - x) * (xx - x);
+                    if (candidate < distance && neighbor[3] != 0) {
+                        nearest = neighbor;
+                        distance = candidate;
+                    }
+                }
+            }
+            if (nearest) {
+                std::copy_n(nearest, 3, pixel);
+            }
+        }
+    }
+}
+
+Raster rasterize(std::string name, const std::string& document, const std::string& css) {
+    GError* error = nullptr;
+    Svg svg(rsvg_handle_new_from_data(reinterpret_cast<const guint8*>(document.data()), document.size(),
+                                     &error), &g_object_unref);
+    if (!svg) {
+        check_svg_error(error, name);
+    }
+    if (!rsvg_handle_set_stylesheet(svg.get(), reinterpret_cast<const guint8*>(css.data()),
+                                    css.size(), &error)) {
+        check_svg_error(error, name);
+    }
+    RsvgLength width{};
+    RsvgLength height{};
+    RsvgRectangle viewbox{};
+    gboolean has_viewbox = false;
+    rsvg_handle_get_intrinsic_dimensions(svg.get(), nullptr, &width, nullptr, &height,
+                                         &has_viewbox, &viewbox);
+    if (!has_viewbox || width.unit != RSVG_UNIT_MM || height.unit != RSVG_UNIT_MM ||
+        !std::isfinite(viewbox.x) || !std::isfinite(viewbox.y) ||
+        !std::isfinite(width.length) || !std::isfinite(height.length) ||
+        width.length <= 0.0 || height.length <= 0.0 || width.length > 64.0 || height.length > 64.0 ||
+        !(viewbox.width > 0.0) || !(viewbox.height > 0.0)) {
+        throw std::runtime_error("Unexpected physical dimensions in S-101 symbol: " + name);
+    }
+    const double pixel_width = width.length * raster_pixels_per_mm;
+    const double pixel_height = height.length * raster_pixels_per_mm;
+    const auto columns = static_cast<int>(std::ceil(pixel_width));
+    const auto rows = static_cast<int>(std::ceil(pixel_height));
+    Raster raster{std::move(name), columns, rows,
+                  static_cast<float>(-viewbox.x * width.length / viewbox.width) * portrayal_pixels_per_mm,
+                  static_cast<float>(-viewbox.y * height.length / viewbox.height) * portrayal_pixels_per_mm,
+                  Bytes(static_cast<std::size_t>(columns * rows * 4))};
+    Surface surface(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, columns, rows), &cairo_surface_destroy);
+    Cairo context(cairo_create(surface.get()), &cairo_destroy);
+    const RsvgRectangle viewport{0.0, 0.0, pixel_width, pixel_height};
+    if (!rsvg_handle_render_document(svg.get(), context.get(), &viewport, &error)) {
+        check_svg_error(error, raster.name);
+    }
+    cairo_surface_flush(surface.get());
+    if (cairo_surface_status(surface.get()) != CAIRO_STATUS_SUCCESS ||
+        cairo_status(context.get()) != CAIRO_STATUS_SUCCESS) {
+        throw std::runtime_error("Cannot allocate SVG raster: " + raster.name);
+    }
+
+    const auto* source = cairo_image_surface_get_data(surface.get());
+    const auto stride = cairo_image_surface_get_stride(surface.get());
+    for (int row = 0; row < rows; ++row) {
+        const auto* argb = reinterpret_cast<const std::uint32_t*>(source + row * stride);
+        auto* output = raster.pixels.data() + row * columns * 4;
+        for (int column = 0; column < columns; ++column) {
+            auto value = argb[column];
+            const auto alpha = value >> 24U;
+            if (alpha == 0) {
+                continue;
+            }
+            const auto straight = [=](std::uint32_t shift) {
+                return static_cast<std::uint8_t>((((value >> shift) & 255U) * 255U + alpha / 2U) / alpha);
+            };
+            output[column * 4 + 0] = straight(16U);
+            output[column * 4 + 1] = straight(8U);
+            output[column * 4 + 2] = straight(0U);
+            output[column * 4 + 3] = static_cast<std::uint8_t>(alpha);
+        }
+    }
+    extend_transparent_colors(raster);
+    return raster;
+}
+
+PortrayalAtlas pack_atlas(std::span<const std::uint8_t> archive) {
+    const auto entries = read_catalogue(archive, [](std::string_view name) {
+        if (!name.starts_with(catalogue_prefix)) {
+            return false;
+        }
+        name.remove_prefix(catalogue_prefix.size());
+        return name == "Symbols/daySvgStyle.css" ||
+               (name.starts_with("Symbols/") && name.ends_with(".svg"));
+    });
+    const auto css = entries.find(std::string(catalogue_prefix) + "Symbols/daySvgStyle.css");
+    if (css == entries.end() || entries.size() != official_symbol_count + 1U) {
+        throw std::runtime_error("Incomplete IHO S-101 atlas sources");
+    }
+
+    std::vector<Raster> rasters;
+    rasters.reserve(atlas_entry_count);
+    for (const auto& [path, source] : entries) {
+        if (path.ends_with(".svg")) {
+            rasters.push_back(rasterize(std::filesystem::path(path).stem().string(), source, css->second));
+        }
+    }
+    for (auto& glyph : make_chart1_glyphs(raster_pixels_per_mm)) {
+        Raster raster{chart1_glyph_name(glyph.code, glyph.magenta), glyph.width, glyph.height,
+                      0, 0, std::move(glyph.rgba)};
+        extend_transparent_colors(raster);
+        rasters.push_back(std::move(raster));
+    }
+    if (rasters.size() != atlas_entry_count) {
+        throw std::runtime_error("Incomplete Chart 1 label glyph set");
+    }
+    std::ranges::sort(rasters, [](const Raster& a, const Raster& b) {
+        if (a.height != b.height) {
+            return a.height > b.height;
+        }
+        return a.name < b.name;
+    });
+
+    struct Position { int x; int y; };
+    std::vector<Position> locations;
+    int x = gutter;
+    int y = gutter;
+    int shelf = 0;
+    for (const auto& raster : rasters) {
+        if (x + raster.width + gutter > atlas_width) {
+            x = gutter;
+            y += shelf + 2 * gutter;
+            shelf = 0;
+        }
+        locations.push_back({x, y});
+        x += raster.width + 2 * gutter;
+        shelf = std::max(shelf, raster.height);
+    }
+    const auto atlas_height = y + shelf + gutter;
+    if (atlas_height > atlas_height_limit) {
+        throw std::runtime_error("IHO S-101 symbols exceed the GPU atlas dimensions");
+    }
+
+    PortrayalAtlas atlas;
+    atlas.image.width = atlas_width;
+    atlas.image.height = static_cast<std::uint32_t>(atlas_height);
+    atlas.image.rgba.resize(static_cast<std::size_t>(atlas_width * atlas_height * 4));
+    const auto uv_x = [](int px) { return static_cast<float>(px) / atlas_width; };
+    const auto uv_y = [=](int px) { return static_cast<float>(px) / static_cast<float>(atlas_height); };
+    constexpr float screen_size = portrayal_pixels_per_mm / raster_pixels_per_mm;
+    for (std::size_t index = 0; index < rasters.size(); ++index) {
+        const auto& raster = rasters[index];
+        const auto location = locations[index];
+        for (int row = 0; row < raster.height; ++row) {
+            const auto* begin = raster.pixels.data() + row * raster.width * 4;
+            auto* destination = atlas.image.rgba.data() +
+                                ((location.y + row) * atlas_width + location.x) * 4;
+            std::copy_n(begin, raster.width * 4, destination);
+        }
+        atlas.symbols.emplace(raster.name,
+            AtlasSymbol{static_cast<float>(raster.width) * screen_size,
+                        static_cast<float>(raster.height) * screen_size,
+                        raster.anchor_x, raster.anchor_y,
+                        uv_x(location.x), uv_y(location.y),
+                        uv_x(location.x + raster.width), uv_y(location.y + raster.height)});
+    }
+    return atlas;
+}
+
+void append_u32(Bytes& output, std::uint32_t value) {
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        output.push_back(static_cast<std::uint8_t>(value >> shift));
+    }
+}
+
+void save_atlas(const std::filesystem::path& path, PortrayalAtlas& atlas) {
+    Bytes output(portrayal_cache_version.begin(), portrayal_cache_version.end());
+    output.reserve(atlas.image.rgba.size() + atlas_entry_count * 48U);
+    append_u32(output, atlas.image.width);
+    append_u32(output, atlas.image.height);
+    append_u32(output, static_cast<std::uint32_t>(atlas.symbols.size()));
+    std::vector<std::string> names;
+    names.reserve(atlas.symbols.size());
+    for (const auto& [name, symbol] : atlas.symbols) {
+        names.push_back(name);
+    }
+    std::ranges::sort(names);
+    for (const auto& name : names) {
+        const auto& symbol = atlas.symbols.at(name);
+        append_u32(output, static_cast<std::uint32_t>(name.size()));
+        output.insert(output.end(), name.begin(), name.end());
+        for (auto value : {symbol.width, symbol.height, symbol.anchor_x, symbol.anchor_y,
+                           symbol.u0, symbol.v0, symbol.u1, symbol.v1}) {
+            append_u32(output, std::bit_cast<std::uint32_t>(value));
+        }
+    }
+    output.insert(output.end(), atlas.image.rgba.begin(), atlas.image.rgba.end());
+    const auto digest = sha256(output);
+    output.insert(output.end(), digest.begin(), digest.end());
+    save_bytes(path, output);
+    atlas.digest = hex_digest(digest);
+}
+
+std::span<const std::uint8_t> consume(std::span<const std::uint8_t>& input, std::size_t count) {
+    if (input.size() < count) {
+        throw std::runtime_error("Truncated IHO S-101 atlas cache");
+    }
+    const auto value = input.first(count);
+    input = input.subspan(count);
+    return value;
+}
+
+std::uint32_t read_u32(std::span<const std::uint8_t>& input) {
+    const auto bytes = consume(input, 4);
+    std::uint32_t result = 0;
+    for (unsigned index = 0; index < bytes.size(); ++index) {
+        result |= std::uint32_t(bytes[index]) << (index * 8U);
+    }
+    return result;
+}
+
+float read_float(std::span<const std::uint8_t>& input) {
+    const auto value = std::bit_cast<float>(read_u32(input));
+    if (!std::isfinite(value)) {
+        throw std::runtime_error("Invalid IHO S-101 atlas coordinate");
+    }
+    return value;
+}
+
+PortrayalAtlas read_atlas(const std::filesystem::path& path) {
+    const auto bytes = read_bytes(path, pixel_limit + atlas_entry_count * 64U);
+    if (bytes.size() < sha256_bytes) {
+        throw std::runtime_error("Truncated IHO S-101 atlas cache");
+    }
+    std::span input(bytes.data(), bytes.size() - sha256_bytes);
+    const auto digest = sha256(input);
+    if (!std::ranges::equal(digest, std::span(bytes).last(sha256_bytes)) ||
+        !std::ranges::equal(consume(input, portrayal_cache_version.size()), portrayal_cache_version)) {
+        throw std::runtime_error("IHO S-101 atlas cache checksum or version mismatch");
+    }
+
+    PortrayalAtlas atlas;
+    atlas.image.width = read_u32(input);
+    atlas.image.height = read_u32(input);
+    const auto count = read_u32(input);
+    if (atlas.image.width != atlas_width || atlas.image.height == 0 ||
+        atlas.image.height > atlas_height_limit || count != atlas_entry_count) {
+        throw std::runtime_error("Invalid IHO S-101 atlas dimensions");
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto name = consume(input, read_u32(input));
+        const AtlasSymbol symbol{read_float(input), read_float(input), read_float(input),
+                                 read_float(input), read_float(input), read_float(input),
+                                 read_float(input), read_float(input)};
+        const auto inserted = atlas.symbols.emplace(std::string(name.begin(), name.end()), symbol);
+        if (name.empty() || name.size() > 32 || !inserted.second || symbol.width <= 0 ||
+            symbol.height <= 0 || symbol.u0 < 0 || symbol.v0 < 0 || symbol.u1 > 1 ||
+            symbol.v1 > 1 || symbol.u0 >= symbol.u1 || symbol.v0 >= symbol.v1) {
+            throw std::runtime_error("Invalid IHO S-101 atlas record");
+        }
+    }
+    if (input.size() != atlas.image.width * atlas.image.height * 4U) {
+        throw std::runtime_error("Invalid IHO S-101 atlas pixel data");
+    }
+    atlas.image.rgba.assign(input.begin(), input.end());
+    atlas.digest = hex_digest(digest);
+    atlas.cache_hit = true;
+    return atlas;
+}
+
+} // namespace
+
+PortrayalAtlas load_portrayal_atlas(const std::filesystem::path& cache_directory,
+                                    const std::filesystem::path& local_catalogue, bool offline) {
+    std::filesystem::create_directories(cache_directory);
+    auto source_path = local_catalogue;
+    Bytes archive;
+    if (source_path.empty()) {
+        source_path = cache_directory / bundle_name;
+        if (std::filesystem::exists(source_path)) {
+            try {
+                archive = verified_archive(source_path);
+            } catch (const std::runtime_error&) {
+                if (offline) {
+                    throw;
+                }
+            }
+        }
+        if (archive.empty()) {
+            if (offline) {
+                throw std::runtime_error("IHO S-101 catalogue is absent from the offline cache: " +
+                                         source_path.string());
+            }
+            const TemporaryFile download(source_path);
+            download_file(portrayal_catalogue_url, download.path);
+            archive = verified_archive(download.path);
+            std::filesystem::rename(download.path, source_path);
+        }
+    } else {
+        archive = verified_archive(local_catalogue);
+    }
+
+    const auto cache_path = cache_directory / (std::string(portrayal_cache_version) + ".atlas");
+    if (std::filesystem::exists(cache_path)) {
+        try {
+            auto atlas = read_atlas(cache_path);
+            atlas.catalogue = source_path;
+            return atlas;
+        } catch (const std::runtime_error&) {
+            // A partial or stale derived cache can be regenerated from the verified source.
+        }
+    }
+    auto atlas = pack_atlas(archive);
+    atlas.catalogue = source_path;
+    save_atlas(cache_path, atlas);
+    return atlas;
+}
+
+std::unordered_map<std::string, std::string> load_catalogue_rules(const std::filesystem::path& path) {
+    const auto entries = read_catalogue(verified_archive(path), [](std::string_view name) {
+        if (!name.starts_with(catalogue_prefix)) {
+            return false;
+        }
+        name.remove_prefix(catalogue_prefix.size());
+        return name.starts_with("Rules/") && name.ends_with(".lua");
+    });
+    Entries rules;
+    for (const auto& [name, contents] : entries) {
+        rules.emplace(std::filesystem::path(name).stem().string(), contents);
+    }
+    return rules;
+}
+
+} // namespace chart

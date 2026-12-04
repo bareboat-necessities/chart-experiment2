@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+viewer=$(realpath "${1:?Pass the chart-experiment2 executable}")
+work_dir=$(mktemp -d)
+trap 'rm -rf -- "$work_dir"' EXIT
+
+# Keep the cold run independent of any chart or portrayal assets from a previous run.
+cache_dir="$work_dir/cache"
+run_and_record() {
+    local log_file=$1
+    shift
+    "$@" 2>&1 | tee "$log_file"
+}
+
+# Exercise the default with no display server, then use a NOAA harbor cell to cover a
+# different source and a dense mix of soundings, area boundaries, and point symbols.
+run_and_record "$work_dir/default-cold.log" env -u DISPLAY -u WAYLAND_DISPLAY \
+    "$viewer" --cache-dir "$cache_dir" --prepare-only
+grep -Fq 'Scene cache miss' "$work_dir/default-cold.log"
+grep -Fq ', 0 rule errors, 0 missing symbols)' "$work_dir/default-cold.log"
+grep -Eq '^AA4C1XMS ready .* [1-9][0-9]* symbol instances\)' "$work_dir/default-cold.log"
+run_and_record "$work_dir/default-warm.log" "$viewer" --cache-dir "$cache_dir" --offline --prepare-only
+grep -Fq 'Scene cache hit' "$work_dir/default-warm.log"
+grep -Fq 'Portrayal atlas cache hit' "$work_dir/default-warm.log"
+run_and_record "$work_dir/panels.log" "$viewer" --cache-dir "$cache_dir" --offline --list-panels
+test "$(grep -Ec '^AA[45]C1[A-Z0-9]{3}( |$)' "$work_dir/panels.log")" -eq 14
+run_and_record "$work_dir/panel.log" "$viewer" --cache-dir "$cache_dir" --offline --panel AA5C1QO2 --prepare-only
+grep -Fq ', 0 rule errors, 0 missing symbols)' "$work_dir/panel.log"
+grep -Eq '^AA5C1QO2 ready .* [1-9][0-9]* symbol instances\)' "$work_dir/panel.log"
+run_and_record "$work_dir/noaa-cold.log" "$viewer" --cache-dir "$cache_dir" --cell US5BOSCD --prepare-only
+grep -Fq 'Scene cache miss' "$work_dir/noaa-cold.log"
+grep -Fq ', 0 rule errors, 0 missing symbols)' "$work_dir/noaa-cold.log"
+
+export XDG_RUNTIME_DIR="$work_dir/runtime"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+export SDL_VIDEODRIVER=x11
+export VK_DRIVER_FILES=${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.json}
+export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+test -r "$VK_DRIVER_FILES"
+test -r "${VK_LAYER_PATH:-/usr/share/vulkan/explicit_layer.d}/VkLayer_khronos_validation.json"
+
+run_and_record "$work_dir/vulkan.log" timeout 60s xvfb-run -a -s '-screen 0 1280x800x24' \
+    "$viewer" --cache-dir "$cache_dir" --cell US5BOSCD --offline --frames 3
+grep -Fq 'Scene cache hit' "$work_dir/vulkan.log"
+if grep -Eq 'Validation Error|VUID-[^ ]+|SYNC-HAZARD' "$work_dir/vulkan.log"; then
+    printf '%s\n' 'Vulkan validation reported an error' >&2
+    exit 1
+fi
