@@ -13,4 +13,8 @@ namespace chart {
 void for_each_safety_boundary(GDALDataset& dataset, double safety_contour,
                               const std::function<void(const OGRLineString&, bool dashed)>& emit);
 
+// Visit the complete lines of S-57 edges with low positional accuracy.
+void for_each_approximate_edge(GDALDataset& dataset,
+                               const std::function<void(int, const OGRLineString&)>& emit);
+
 } // namespace chart

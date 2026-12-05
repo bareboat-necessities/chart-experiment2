@@ -26,14 +26,16 @@ add_executable(chart-experiment2
     src/main.cpp src/cache.cpp src/download.cpp src/enc.cpp src/chart1_scene.cpp src/feature_info.cpp src/safety_edges.cpp
     src/portrayal.cpp src/point_portrayal.cpp src/chart1_instructions.cpp src/chart1_patterns.cpp
     src/palette.cpp src/portrayal_dates.cpp src/pdf_export.cpp src/pdf_symbols.cpp
-    src/pdf_chart_furniture.cpp src/chart_furniture_data.cpp src/vulkan_viewer.cpp)
+    src/pdf_chart_furniture.cpp src/chart_furniture_data.cpp src/pdf_graticule.cpp src/pdf_isogonic.cpp
+    src/pdf_tide_tables.cpp src/chart_reference_services.cpp src/pdf_caution_notes.cpp src/vulkan_viewer.cpp)
 add_dependencies(chart-experiment2 chart-shaders)
 target_compile_features(chart-experiment2 PRIVATE cxx_std_20)
 set_target_properties(chart-experiment2 PROPERTIES CXX_EXTENSIONS OFF)
 target_compile_options(chart-experiment2 PRIVATE -Wall -Wextra -Wpedantic)
 file(RELATIVE_PATH INSTALLED_SHADERS "${CMAKE_INSTALL_FULL_BINDIR}"
     "${CMAKE_INSTALL_FULL_DATADIR}/chart-experiment2/shaders")
-set(SCENE_INPUTS src/scene.hpp src/enc.cpp src/chart1_scene.cpp src/safety_edges.cpp src/point_portrayal.cpp
+set(SCENE_INPUTS src/scene.hpp src/enc.cpp src/chart_projection.hpp src/chart1_scene.cpp
+    src/safety_edges.cpp src/safety_edges.hpp src/point_portrayal.cpp
     src/chart1_instructions.cpp src/chart1_instructions.hpp src/chart1_patterns.cpp src/chart1_patterns.hpp
     src/portrayal.cpp src/portrayal.hpp src/portrayal_bundle.hpp
     src/palette.cpp src/palette.hpp src/feature_info.cpp src/portrayal_settings.hpp

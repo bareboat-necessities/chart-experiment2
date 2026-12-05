@@ -1,7 +1,12 @@
 #include "pdf_export.hpp"
 
+#include "chart_reference_services.hpp"
+#include "pdf_caution_notes.hpp"
 #include "pdf_chart_furniture.hpp"
+#include "pdf_graticule.hpp"
+#include "pdf_isogonic.hpp"
 #include "pdf_symbols.hpp"
+#include "pdf_tide_tables.hpp"
 #include "scene.hpp"
 
 #include <cairo-pdf.h>
@@ -262,6 +267,44 @@ void draw_symbols(cairo_t* context, const Page& page, const std::vector<SymbolIn
     }
 }
 
+void next_page(cairo_t* context, double width, double height) {
+    cairo_show_page(context);
+    cairo_pdf_surface_set_size(cairo_get_target(context), width, height);
+}
+
+void draw_paper_tables(cairo_t* context, const PdfPaperLayout& paper, const RenderScene& scene) {
+    if (paper.tides) {
+        const auto pages = pdf_tide_table_page_count(*paper.tides);
+        for (std::size_t page = 0; page < pages; ++page) {
+            next_page(context, pdf_tide_table_width, pdf_tide_table_height);
+            draw_pdf_tide_table_page(context, *paper.tides, page);
+        }
+    }
+    constexpr double inset = 30;
+    constexpr double width = pdf_tide_table_width - 2 * inset;
+    constexpr double height = pdf_tide_table_height - 2 * inset;
+    auto facilities = paper.marinas;
+    while (!facilities.empty()) {
+        std::size_t count = 1;
+        while (count < facilities.size() &&
+               pdf_marina_facilities_height(context, facilities.first(count + 1), width) <= height) {
+            ++count;
+        }
+        const auto rows = facilities.first(count);
+        const auto rows_height = pdf_marina_facilities_height(context, rows, width);
+        next_page(context, pdf_tide_table_width, std::max(pdf_tide_table_height, rows_height + 2 * inset));
+        draw_pdf_marina_facilities(context, rows, inset, inset, width);
+        facilities = facilities.subspan(count);
+    }
+    if (paper.source_notes) {
+        const auto notes = read_pdf_caution_notes(scene.features, scene.origin);
+        for (const auto& caution : layout_pdf_caution_notes(context, notes)) {
+            next_page(context, pdf_caution_page_width, pdf_caution_page_height);
+            draw_pdf_caution_page(context, caution);
+        }
+    }
+}
+
 template <typename Draw>
 void write_pdf(const std::filesystem::path& destination, double width, double height,
                std::string_view title, Draw draw) {
@@ -291,31 +334,50 @@ void write_pdf(const std::filesystem::path& destination, double width, double he
 
 void export_pdf(const std::filesystem::path& destination, const RenderScene& scene,
                 const PortrayalAtlas& atlas, std::string_view title, double scale_denominator,
-                std::span<const ChartFurnitureData> furniture) {
+                const PdfPaperLayout* paper) {
     if (scene.triangles.size() % 3 != 0 || scene.lines.size() % 2 != 0) {
         throw std::runtime_error("Cannot export an incomplete chart geometry batch");
     }
     auto page = fit_page(scene.bounds, scale_denominator);
     extend_page_for_symbols(page, scene.symbols);
-    const double width = page.width + (furniture.empty() ? 0 : pdf_furniture_sidebar_width);
-    const double height = furniture.empty() ? page.height : std::max(page.height, pdf_furniture_minimum_height);
-    if (width > maximum_pdf_page_side) {
+    const double padding = paper ? pdf_graticule_margin : 0;
+    page.origin_x += padding;
+    page.origin_y += padding;
+    const double chart_width = page.width + 2 * padding;
+    const double width = chart_width + (paper ? pdf_furniture_sidebar_width : 0);
+    const double height = paper ? std::max(page.height + 2 * padding, pdf_furniture_minimum_height) : page.height;
+    if (width > maximum_pdf_page_side || height > maximum_pdf_page_side) {
         throw std::invalid_argument("PDF page scale with chart furniture is outside the supported range");
     }
+    const PdfGraticuleFrame grid{page.x(scene.bounds.min_x), page.y(scene.bounds.max_y),
+                                page.x(scene.bounds.max_x), page.y(scene.bounds.min_y),
+                                page.origin_x, page.origin_y, page.scale};
     write_pdf(destination, width, height, title, [&](cairo_t* context) {
-        if (!furniture.empty()) {
+        if (paper) {
             cairo_save(context);
-            cairo_rectangle(context, 0, 0, page.width, page.height);
+            cairo_rectangle(context, padding, padding, page.width, page.height);
             cairo_clip(context);
         }
         set_color(context, scene.background);
-        cairo_paint(context);
+        if (paper) {
+            cairo_rectangle(context, grid.left, grid.top, grid.right - grid.left, grid.bottom - grid.top);
+            cairo_fill(context);
+        } else {
+            cairo_paint(context);
+        }
         draw_triangles(context, page, scene.triangles);
+        if (paper) draw_pdf_graticule(context, scene.origin, grid, false);
         draw_lines(context, page, scene.lines);
+        if (paper) {
+            draw_pdf_isogonics(context, scene.features, page.scale, page.origin_x, page.origin_y,
+                               grid.left, grid.top, grid.right - grid.left, grid.bottom - grid.top);
+        }
         draw_symbols(context, page, scene.symbols, atlas);
-        if (!furniture.empty()) {
+        if (paper) {
             cairo_restore(context);
-            draw_pdf_chart_furniture(context, page.width, page.height, page.scale, title, furniture);
+            draw_pdf_graticule(context, scene.origin, grid, true);
+            draw_pdf_chart_furniture(context, chart_width, page.scale, title, paper->cells, paper->magnetic_point);
+            draw_paper_tables(context, *paper, scene);
         }
     });
 }

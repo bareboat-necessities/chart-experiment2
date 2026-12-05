@@ -1,5 +1,7 @@
 #pragma once
 
+#include "scene.hpp"
+
 #include <filesystem>
 #include <span>
 #include <string_view>
@@ -7,12 +9,21 @@
 namespace chart {
 
 struct PortrayalAtlas;
-struct RenderScene;
 struct ChartFurnitureData;
+struct MarinaFacility;
+struct PdfTideTables;
+
+struct PdfPaperLayout {
+    std::span<const ChartFurnitureData> cells;
+    std::optional<EncOrigin> magnetic_point;
+    const PdfTideTables* tides{};
+    std::span<const MarinaFacility> marinas;
+    bool source_notes{};
+};
 
 void export_pdf(const std::filesystem::path& destination, const RenderScene& scene,
                 const PortrayalAtlas& atlas, std::string_view title, double scale_denominator = 0,
-                std::span<const ChartFurnitureData> furniture = {});
+                const PdfPaperLayout* paper = nullptr);
 void export_pdf_furniture_reference(const std::filesystem::path& destination);
 
 } // namespace chart

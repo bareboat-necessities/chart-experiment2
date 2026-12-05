@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -160,36 +161,36 @@ void append_point(OGRLineString& line, double longitude, double latitude) {
     }
 }
 
-void emit_boundary(const OGRFeature& feature, const NodeIndex& nodes,
-                   const std::function<void(const OGRLineString&, bool)>& emit) {
+bool spatial_edge(const OGRFeature& feature, const NodeIndex& nodes, OGRLineString& line) {
     if (feature.GetFieldAsInteger("NAME_RCNM_0") != connected_node_record ||
         feature.GetFieldAsInteger("NAME_RCNM_1") != connected_node_record) {
-        return;
+        return false;
     }
     auto start = nodes.find(feature.GetFieldAsInteger("NAME_RCID_0"));
     auto end = nodes.find(feature.GetFieldAsInteger("NAME_RCID_1"));
-    if (start == nodes.end() || end == nodes.end()) return;
+    if (start == nodes.end() || end == nodes.end()) return false;
     if (feature.GetFieldAsInteger("TOPI_0") == 2 && feature.GetFieldAsInteger("TOPI_1") == 1) {
         std::swap(start, end);
     }
     const auto* geometry = feature.GetGeometryRef();
-    OGRLineString line;
     append_point(line, start->second.longitude, start->second.latitude);
     if (geometry && !geometry->IsEmpty()) {
-        if (wkbFlatten(geometry->getGeometryType()) != wkbLineString) return;
+        if (wkbFlatten(geometry->getGeometryType()) != wkbLineString) return false;
         const auto* interior = geometry->toLineString();
         for (int i = 0; i < interior->getNumPoints(); ++i) {
             const auto x = interior->getX(i);
             const auto y = interior->getY(i);
-            if (!std::isfinite(x) || !std::isfinite(y)) return;
+            if (!std::isfinite(x) || !std::isfinite(y)) return false;
             append_point(line, x, y);
         }
     }
     append_point(line, end->second.longitude, end->second.latitude);
-    if (line.getNumPoints() >= 2) {
-        const auto quality = feature.GetFieldAsInteger("QUAPOS");
-        emit(line, quality > 1 && quality < 10);
-    }
+    return line.getNumPoints() >= 2;
+}
+
+bool approximate_edge(const OGRFeature& feature) {
+    const auto quality = feature.GetFieldAsInteger("QUAPOS");
+    return (quality >= 2 && quality <= 9) || quality == 11;
 }
 
 } // namespace
@@ -210,8 +211,24 @@ void for_each_safety_boundary(GDALDataset& dataset, double safety_contour,
     const auto nodes = connected_nodes(*node_layer);
     for_each_feature(edge_layer, [&](const OGRFeature& feature) {
         if (edges.contains(feature.GetFieldAsInteger("RCID"))) {
-            emit_boundary(feature, nodes, emit);
+            OGRLineString line;
+            if (spatial_edge(feature, nodes, line)) emit(line, approximate_edge(feature));
         }
+    });
+}
+
+void for_each_approximate_edge(GDALDataset& dataset,
+                               const std::function<void(int, const OGRLineString&)>& emit) {
+    auto* edge_layer = dataset.GetLayerByName("Edge");
+    auto* node_layer = dataset.GetLayerByName("ConnectedNode");
+    if (!edge_layer || !node_layer) return;
+
+    std::optional<NodeIndex> nodes;
+    for_each_feature(edge_layer, [&](const OGRFeature& feature) {
+        if (!approximate_edge(feature)) return;
+        if (!nodes) nodes = connected_nodes(*node_layer);
+        OGRLineString line;
+        if (spatial_edge(feature, *nodes, line)) emit(feature.GetFieldAsInteger("RCID"), line);
     });
 }
 

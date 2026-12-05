@@ -344,6 +344,7 @@ EncScene read_chart1(std::span<const std::filesystem::path> cells, const Chart1P
 
     EncScene chart;
     chart.bounds = bounds_of(context, claimed.get());
+    chart.origin = *layout.origin;
     for (auto& scene : scenes) {
         append(chart.triangles, scene.triangles);
         append(chart.lines, scene.lines);

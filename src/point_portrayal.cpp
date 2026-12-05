@@ -17,7 +17,9 @@
 #include <memory>
 #include <numbers>
 #include <optional>
+#include <span>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 
 namespace chart {
@@ -110,7 +112,8 @@ constexpr Attribute attributes[]{
     {"CATLAM", "categoryOfLateralMark", ValueKind::integer}, {"CATLIT", "categoryOfLight", ValueKind::list},
     {"CATLMK", "categoryOfLandmark", ValueKind::list}, {"CATLND", "categoryOfLandRegion", ValueKind::list},
     {"CATMFA", "categoryOfMarineFarm", ValueKind::integer}, {"CATOBS", "categoryOfObstruction", ValueKind::integer},
-    {"CATOFP", "categoryOfOffshorePlatform", ValueKind::list}, {"CATPLE", "categoryOfPile", ValueKind::integer},
+    {"CATOFP", "categoryOfOffshorePlatform", ValueKind::list},
+    {"CATPIL", "categoryOfPilotBoardingPlace", ValueKind::integer}, {"CATPLE", "categoryOfPile", ValueKind::integer},
     {"CATPRA", "categoryOfProductionArea", ValueKind::integer}, {"CATRAS", "categoryOfRadarStation", ValueKind::integer},
     {"CATROS", "categoryOfRadioStation", ValueKind::list}, {"CATRSC", "categoryOfRescueStation", ValueKind::list},
     {"CATSIL", "categoryOfSiloTank", ValueKind::integer}, {"CATSLC", "categoryOfShorelineConstruction", ValueKind::integer},
@@ -162,7 +165,8 @@ local pointMethods = {
         if feature._colocatedLight then
             association = {AssociatedFeatures = {{Code = feature._colocatedLight}}}
         elseif feature.PrimitiveType == PrimitiveType.Curve or
-            (feature.PrimitiveType == PrimitiveType.Surface and feature.Code == 'ShorelineConstruction') then
+            (feature.PrimitiveType == PrimitiveType.Surface and
+                (feature.Code == 'ShorelineConstruction' or feature.Code == 'Wreck')) then
             association = spatialAssociation(feature)
         else
             return emptyIterator
@@ -197,6 +201,9 @@ function ChartViewerRun(rule, feature, context, colocatedText, dateHighlight)
         DrawingInstructions = output,
         AddInstructions = function(_, value) output[#output + 1] = value end,
         AddTextInstruction = function(self, text, textGroup, textPriority, featureGroup, priority, lightDescription)
+            if feature.Code == 'SeabedArea' and textGroup == 25 then
+                text = feature._seabedLabel or text
+            end
             if text and #text > 0 then
                 output[#output + 1] = {text, textPriority or 23, lightDescription or false}
             end
@@ -209,6 +216,16 @@ function ChartViewerRun(rule, feature, context, colocatedText, dateHighlight)
         end,
     }
     local viewingGroup = rule(feature, portrayal, context)
+    if feature.Code == 'SeabedArea' and feature._hardBottom then
+        portrayal:AddInstructions('FontSize:10;FontColor:CHBLK;TextAlignHorizontal:Center;TextAlignVertical:Center')
+        portrayal:AddTextInstruction('h', 25, 24, viewingGroup)
+    end
+    if context.PaperAnnotations and feature.Code == 'PilotBoardingPlace' and feature.categoryOfPilotBoardingPlace == 2 then
+        -- INT 1 T1.4 uses an H beside the paper pilot boarding symbol.
+        local offset = feature.PrimitiveType == PrimitiveType.Surface and '7.02' or '3.51'
+        portrayal:AddInstructions('LocalOffset:' .. offset .. ',-3.51;TextAlignHorizontal:Start;TextAlignVertical:Center;FontSize:10;FontColor:CHMGD')
+        portrayal:AddTextInstruction('H', 21, 24, viewingGroup)
+    end
     if context.ChartOne and viewingGroup then
         if not feature._nameRead then
             local name = GetFeatureName(feature)
@@ -249,6 +266,20 @@ function ChartViewerSector(feature, first, last, orientation)
     feature.rhythmOfLight.lightSector = {sector}
     feature.sectorCharacteristics = {feature.rhythmOfLight}
 end
+
+function ChartViewerAppendSector(feature, member)
+    local addition = member.sectorCharacteristics[1]
+    local period = addition.signalPeriod and addition.signalPeriod:ToNumber()
+    for _, rhythm in ipairs(feature.sectorCharacteristics) do
+        if rhythm.lightCharacteristic == addition.lightCharacteristic and
+           (rhythm.signalPeriod and rhythm.signalPeriod:ToNumber()) == period and
+           rhythm.signalGroup[1] == addition.signalGroup[1] and rhythm._sequence == addition._sequence then
+            table.insert(rhythm.lightSector, addition.lightSector[1])
+            return
+        end
+    end
+    table.insert(feature.sectorCharacteristics, addition)
+end
 )";
 
 std::string_view get(const EncPoint& point, std::string_view acronym) {
@@ -280,8 +311,8 @@ std::optional<T> number(std::string_view input) {
     return value;
 }
 
-std::vector<int> integer_list(std::string_view input) {
-    // GDAL formats OFTIntegerList as "(length:a,b,c)".
+std::string_view unwrapped_list(std::string_view input) {
+    // GDAL formats list fields as "(length:a,b,c)" unless LIST_AS_STRING is enabled.
     if (input.starts_with('(') && input.ends_with(')')) {
         const auto colon = input.find(':');
         if (colon == std::string_view::npos) {
@@ -289,9 +320,11 @@ std::vector<int> integer_list(std::string_view input) {
         }
         input = input.substr(colon + 1, input.size() - colon - 2);
     }
-    if (input.size() > 1024) {
-        return {};
-    }
+    return input.size() <= 1024 ? input : std::string_view{};
+}
+
+std::vector<int> integer_list(std::string_view input) {
+    input = unwrapped_list(input);
     std::vector<int> values;
     while (!input.empty()) {
         const auto delimiter = input.find(',');
@@ -304,6 +337,110 @@ std::vector<int> integer_list(std::string_view input) {
         input.remove_prefix(delimiter + 1);
     }
     return values;
+}
+
+std::vector<std::vector<int>> seabed_layers(std::string_view input) {
+    input = unwrapped_list(input);
+    if (input.empty()) return {};
+    std::vector<std::vector<int>> layers(1);
+    while (true) {
+        const auto delimiter = input.find_first_of(",/");
+        layers.back().push_back(number<int>(input.substr(0, delimiter)).value_or(0));
+        if (delimiter == input.npos) break;
+        if (input[delimiter] == '/') layers.emplace_back();
+        input.remove_prefix(delimiter + 1);
+    }
+    return layers;
+}
+
+bool information_is(const EncPoint& point, std::string_view term) {
+    const auto text = trimmed(get(point, "INFORM"));
+    return text.size() == term.size() && g_ascii_strncasecmp(text.data(), term.data(), term.size()) == 0;
+}
+
+std::optional<int> virtual_aid_type(const EncPoint& point) {
+    const auto class_name = trimmed(get(point, "CLSNAM"));
+    const auto comma = class_name.find(',');
+    const auto kind = trimmed(class_name.substr(0, comma));
+    const auto equal = [](std::string_view lhs, std::string_view rhs) {
+        return lhs.size() == rhs.size() && g_ascii_strncasecmp(lhs.data(), rhs.data(), rhs.size()) == 0;
+    };
+    if (!equal(kind, "Virtual AtoN") && !equal(kind, "Virtual AIS AtoN")) return std::nullopt;
+    if (comma == class_name.npos) return 0;
+    const auto category = trimmed(class_name.substr(comma + 1));
+    // S-57 UOC Table 12.6 CLSNAM categories and S-101 DCEG §27.198 enumerations.
+    constexpr std::array<std::pair<std::string_view, int>, 8> types{{
+        {"North Cardinal", 1}, {"East Cardinal", 2}, {"South Cardinal", 3}, {"West Cardinal", 4},
+        {"Isolated Danger", 9}, {"Safe Water", 10}, {"Special Purpose", 11}, {"Wreck Marking", 12},
+    }};
+    for (const auto& [name, value] : types) {
+        if (equal(category, name)) return value;
+    }
+    const auto system = number<int>(get(point, "PORTRAYAL_BUOYAGE_SYSTEM"));
+    if (system == 1 || system == 2) {
+        const auto offset = system == 1 ? 0 : 2;
+        if (equal(category, "Port Lateral")) return 5 + offset;
+        if (equal(category, "Starboard Lateral")) return 6 + offset;
+    }
+    return 0;
+}
+
+bool morse_group(std::string_view group) {
+    const auto letter = [](char c) { return c >= 'A' && c <= 'Z'; };
+    return (!group.empty() && group.size() <= 4 && std::ranges::all_of(group, letter)) ||
+           (group.size() == 2 && letter(group[0]) && group[1] >= '0' && group[1] <= '9');
+}
+
+std::string paper_fog_caption(const EncPoint& point) {
+    constexpr std::array<std::string_view, 11> types{
+        "", "GUN", "DIA", "SIREN", "HORN", "HORN", "HORN", "BELL", "WHIS", "GONG", "HORN",
+    };
+    const auto category = number<unsigned>(get(point, "CATFOG")).value_or(0);
+    if (category == 0 || category >= types.size()) return {};
+    std::string caption(types[category]);
+    auto groups = trimmed(get(point, "SIGGRP"));
+    while (!groups.empty()) {
+        const bool bracketed = groups.starts_with('(');
+        const auto end = bracketed ? groups.find(')') : groups.size();
+        if (end == groups.npos) break;
+        const auto group = bracketed ? groups.substr(1, end - 1) : groups;
+        const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+        const bool count = !group.empty() && digit(group.front()) && digit(group.back()) &&
+            group.find("++") == group.npos && std::ranges::all_of(group, [&](char c) { return digit(c) || c == '+'; });
+        if (morse_group(group)) caption += " Mo(" + std::string(group) + ')';
+        else if (count) caption += '(' + std::string(group) + ')';
+        if (!bracketed) break;
+        groups.remove_prefix(end + 1);
+    }
+    const auto append = [&](std::string_view key, const char* unit) {
+        if (const auto value = number<double>(get(point, key)); value && *value > 0) {
+            char buffer[32];
+            if (const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), *value);
+                error == std::errc{}) {
+                caption += ' ';
+                caption.append(buffer, end);
+                caption += unit;
+            }
+        }
+    };
+    append("SIGPER", "s");
+    append("VALMXR", "M");
+    const auto generation = integer_list(get(point, "SIGGEN"));
+    if (std::ranges::any_of(generation, [](auto code) { return code == 3 || code == 5 || code == 6; })) {
+        caption += " (man)";
+    }
+    return caption;
+}
+
+std::string paper_racon_caption(const EncPoint& point) {
+    const auto category = number<int>(get(point, "CATRTB"));
+    if (category != 2 && category != 3) return {};
+    auto group = trimmed(get(point, "SIGGRP"));
+    if (group.size() >= 2 && group.starts_with('(') && group.ends_with(')')) {
+        group = group.substr(1, group.size() - 2);
+    }
+    // IHO S-4 B-486.3 includes the identification with the paper legend.
+    return morse_group(group) ? "RACON (" + std::string(group) + ')' : "RACON";
 }
 
 int vertical_technique(int s57_value) {
@@ -375,11 +512,19 @@ const char* feature_code(const EncPoint& point, int primitive = 0) {
         const auto categories = integer_list(get(point, "CATLMK"));
         return std::ranges::find(categories, 19) != categories.end() ? "WindTurbine" : "Landmark";
     }
-    if (point.acronym == "OBSTRN" && mode("CATOBS") == 7) {
-        // S-65 Annex B §6.2.2 treats point and area foul grounds as a separate feature.
-        if (source_primitive == 1 || source_primitive == 3) {
+    if (point.acronym == "OBSTRN") {
+        // S-65 Annex B §6.2.2 uses these explicit conventions for legacy obstructions.
+        if (mode("CATOBS") == 7 && (source_primitive == 1 || source_primitive == 3)) {
             return "FoulGround";
         }
+        if ((source_primitive == 2 || source_primitive == 3) && information_is(point, "Submerged weir")) {
+            return "Dam";
+        }
+    }
+    if (point.acronym == "CTNARE" && (source_primitive == 1 || source_primitive == 3) &&
+        information_is(point, "Discoloured water")) {
+        // S-65 Annex B §6.5 reserves the discoloured-water rule for this encoded information.
+        return "DiscolouredWater";
     }
     if (point.acronym == "WEDKLP" && mode("CATWED") == 3) {
         return "Seagrass";
@@ -507,6 +652,59 @@ std::string s100_date(std::string_view input) {
     return {};
 }
 
+void push_seabed_characteristics(lua_State* state, const EncPoint& point, int feature) {
+    constexpr std::array<std::string_view, 19> natures{
+        "", "M", "Cy", "Si", "S", "St", "G", "P", "Cb", "R", "", "R", "", "", "Co", "", "", "Sh", "R",
+    };
+    constexpr std::array<std::string_view, 11> qualifiers{
+        "", "f", "m", "c", "bk", "sy", "so", "sf", "v", "ca", "h",
+    };
+    const auto nature = seabed_layers(get(point, "NATSUR"));
+    const auto quality = seabed_layers(get(point, "NATQUA"));
+    std::string label;
+    lua_createtable(state, 4, 0);
+    int index = 1;
+    for (std::size_t layer = 0; layer < nature.size(); ++layer) {
+        std::string layer_label;
+        for (std::size_t part = 0; part < nature[layer].size(); ++part) {
+            const auto kind = static_cast<std::size_t>(nature[layer][part]);
+            if (kind >= natures.size() || natures[kind].empty()) continue;
+            const auto qualifier = layer < quality.size() && part < quality[layer].size()
+                ? static_cast<std::size_t>(quality[layer][part]) : 0;
+            lua_createtable(state, 0, 3);
+            const auto characteristics = lua_absindex(state, -1);
+            set_number(state, characteristics, "natureOfSurface", static_cast<int>(kind));
+            set_number(state, characteristics, "underlyingLayer", static_cast<int>(layer));
+            if (!layer_label.empty()) layer_label += ' ';
+            if (qualifier > 0 && qualifier < qualifiers.size()) {
+                set_number(state, characteristics, "natureOfSurfaceQualifyingTerms", static_cast<int>(qualifier));
+                layer_label += qualifiers[qualifier];
+            }
+            layer_label += natures[kind];
+            lua_seti(state, -2, index++);
+        }
+        if (!layer_label.empty()) {
+            if (!label.empty()) label += '/';
+            label += layer_label;
+        }
+    }
+    const bool hard_bottom = nature.empty() && quality.size() == 1 &&
+        std::ranges::equal(quality.front(), std::array{10});
+    if (hard_bottom) {
+        lua_createtable(state, 0, 2);
+        const auto characteristics = lua_absindex(state, -1);
+        set_number(state, characteristics, "natureOfSurfaceQualifyingTerms", 10);
+        set_number(state, characteristics, "underlyingLayer", 0);
+        lua_seti(state, -2, index);
+    }
+    lua_setfield(state, feature, "surfaceCharacteristics");
+    if (hard_bottom) {
+        lua_pushboolean(state, true);
+        lua_setfield(state, feature, "_hardBottom");
+    }
+    set_text(state, feature, "_seabedLabel", label);
+}
+
 void push_feature(lua_State* state, const EncPoint& point, const char* rule, std::optional<int> topmark,
                   int primitive) {
     lua_createtable(state, 0, 20);
@@ -514,6 +712,9 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, std
     lua_pushstring(state, rule);
     lua_setfield(state, feature, "Code");
     set_number(state, feature, "PrimitiveType", primitive);
+    if (std::string_view(rule) == "VirtualAISAidToNavigation") {
+        set_number(state, feature, "virtualAISAidToNavigationType", virtual_aid_type(point).value_or(0));
+    }
 
     // Some mandatory list fields may be empty after an S-57 unknown attribute value.
     for (const char* name : {"colour", "status", "signalGeneration", "featureName",
@@ -634,6 +835,22 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, std
             scale_field(state, feature, "defaultClearanceDepth", std::max(20.1, seabed - 66.0));
         }
     }
+    if (point.acronym == "OBSTRN" && std::string_view(rule) == "Obstruction") {
+        // These standardized S-57 INFORM values convert to S-101 category values.
+        // Volcanoes are valid only as point features.
+        if (primitive == 1 && information_is(point, "Active submarine volcano")) {
+            set_number(state, feature, "categoryOfObstruction", 21);
+        } else if (information_is(point, "Wave energy device")) {
+            set_number(state, feature, "categoryOfObstruction", 12);
+        } else if (information_is(point, "Underwater turbine")) {
+            set_number(state, feature, "categoryOfObstruction", 20);
+        } else if (information_is(point, "Decommissioned platform jacket")) {
+            set_number(state, feature, "categoryOfObstruction", 24);
+        }
+    }
+    if (point.acronym == "OBSTRN" && std::string_view(rule) == "Dam") {
+        set_number(state, feature, "categoryOfDam", 1);
+    }
     if (point.acronym == "CTRPNT") {
         const auto category = number<int>(get(point, "CATCTR"));
         set_list(state, feature, "categoryOfLandmark", {category == 1 ? 22 : 23});
@@ -649,18 +866,13 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, std
         // S-65 Annex B §11.7.4 maps wind and tank farms from CATPRA.
         // S-57 can identify wave and current farms in a standardized INFORM value.
         const auto category = number<int>(get(point, "CATPRA"));
-        const auto information = trimmed(get(point, "INFORM"));
-        const auto matches = [&](std::string_view term) {
-            return information.size() == term.size() &&
-                g_ascii_strncasecmp(information.data(), term.data(), term.size()) == 0;
-        };
         if (category == 9) {
             set_number(state, feature, "categoryOfOffshoreProductionArea", 1);
         } else if (category == 8) {
             set_number(state, feature, "categoryOfOffshoreProductionArea", 4);
-        } else if (matches("Wave farm")) {
+        } else if (information_is(point, "Wave farm")) {
             set_number(state, feature, "categoryOfOffshoreProductionArea", 2);
-        } else if (matches("Current farm")) {
+        } else if (information_is(point, "Current farm")) {
             set_number(state, feature, "categoryOfOffshoreProductionArea", 3);
         }
     }
@@ -767,18 +979,7 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, std
         lua_setfield(state, feature, "valueOfLocalMagneticAnomaly");
     }
     if (point.acronym == "SBDARE") {
-        lua_createtable(state, 4, 0);
-        int index = 1;
-        for (const auto nature : integer_list(get(point, "NATSUR"))) {
-            // S-101 SeabedArea accepts this subset of S-57 nature-of-surface codes.
-            constexpr int converted[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 14, 17, 18};
-            if (std::ranges::find(converted, nature) != std::ranges::end(converted)) {
-                lua_createtable(state, 0, 1);
-                set_number(state, lua_absindex(state, -1), "natureOfSurface", nature);
-                lua_seti(state, -2, index++);
-            }
-        }
-        lua_setfield(state, feature, "surfaceCharacteristics");
+        push_seabed_characteristics(state, point, feature);
     }
     if (point.acronym == "LIGHTS") {
         const auto range = number<double>(get(point, "VALNMR"));
@@ -799,6 +1000,7 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, std
             lua_seti(state, -2, 1);
         }
         lua_setfield(state, rhythm, "signalGroup");
+        set_text(state, rhythm, "_sequence", get(point, "SIGSEQ"));
         lua_setfield(state, feature, "rhythmOfLight");
         if (std::string_view(rule) == "LightSectored") {
             lua_getglobal(state, "ChartViewerSector");
@@ -868,6 +1070,8 @@ public:
         lua_setfield(state, context, "FourShades");
         lua_pushboolean(state, settings.shallow_water_dangers);
         lua_setfield(state, context, "ShallowWaterDangers");
+        lua_pushboolean(state, settings.paper_annotations);
+        lua_setfield(state, context, "PaperAnnotations");
         context_ = luaL_ref(state, LUA_REGISTRYINDEX);
     }
 
@@ -885,7 +1089,8 @@ public:
     }
 
     void point(const EncPoint& point, const char* module, std::optional<int> topmark, int primitive,
-               int colocated_text, auto emit, auto text, const char* colocated_light = nullptr) {
+               int colocated_text, auto emit, auto text, const char* colocated_light = nullptr,
+               std::span<const EncPoint* const> additional_sectors = {}) {
         auto* state = state_.get();
         const LuaStack frame(state);
         load_module(module);
@@ -894,6 +1099,13 @@ public:
             throw std::runtime_error("IHO rule does not implement the expected point entry");
         }
         push_feature(state, point, module, topmark, primitive);
+        const auto sector_feature = lua_absindex(state, -1);
+        for (const auto* sector : additional_sectors) {
+            lua_getglobal(state, "ChartViewerAppendSector");
+            lua_pushvalue(state, sector_feature);
+            push_feature(state, *sector, module, std::nullopt, primitive);
+            call(state, 2, 0);
+        }
         if (colocated_light) {
             lua_pushstring(state, colocated_light);
             lua_setfield(state, -2, "_colocatedLight");
@@ -1513,6 +1725,37 @@ struct LightLocation {
     }
 };
 
+using SectorGroups = std::unordered_map<std::string_view, std::vector<const EncPoint*>>;
+
+SectorGroups sector_groups(std::span<const EncPoint> points) {
+    SectorGroups groups;
+    for (const auto& point : points) {
+        if (point.acronym != "LIGHTS") continue;
+        const auto group = get(point, "PORTRAYAL_SECTOR_GROUP");
+        if (group.empty() || std::string_view(feature_code(point)) != "LightSectored") continue;
+        const auto visibility = integer_list(get(point, "LITVIS"));
+        // Obscured light sectors retain their own display. S-65 §12.8.6.1
+        // specifies that they are omitted from the combined S-101 feature.
+        if (std::ranges::find(visibility, 7) == visibility.end()) {
+            groups[group].push_back(&point);
+        }
+    }
+    std::erase_if(groups, [](const auto& item) {
+        const auto& members = item.second;
+        if (members.size() < 2) return true;
+        // Keep feature-level properties on the source feature when a combined
+        // portrayal could change their meaning or when display lifetimes differ.
+        constexpr std::array attributes{"CATLIT", "HEIGHT", "VERDAT", "STATUS", "OBJNAM", "EXCLIT", "MLTYLT",
+            "SCAMIN", "SCAMAX", "DATSTA", "DATEND", "PERSTA", "PEREND", "MARSYS"};
+        const auto& first = *members.front();
+        return std::ranges::any_of(members, [&](const EncPoint* member) {
+            return position_key(*member) != position_key(first) ||
+                !std::ranges::all_of(attributes, [&](const char* key) { return get(*member, key) == get(first, key); });
+        });
+    });
+    return groups;
+}
+
 bool buoy_or_beacon(const EncPoint& point) {
     return point.acronym.starts_with("BOY") || point.acronym.starts_with("BCN") ||
            point.acronym == "LITFLT" ||
@@ -1665,22 +1908,33 @@ bool label(SymbolOutput& output, const EncPoint& point, const Chart1PointInstruc
     return drawn;
 }
 
-void chart1_symbols(SymbolOutput& output, const EncPoint& point, float max_scale, bool chart1) {
+void chart1_symbols(SymbolOutput& output, Rules& rules, const EncPoint& point, float max_scale, bool chart1) {
     const auto first = output.layers[text_layer].size();
     bool drawn = false;
+    bool drawn_symbol = false;
     bool has_info_symbol = false;
     for (const auto& command : parse_chart1_point_instructions(get(point, "SYMINS"),
                                                                get(point, "S101_TEXT").empty())) {
         if (!command.symbol.empty()) {
             has_info_symbol |= command.symbol == "INFORM01";
-            drawn |= output.emit(command.symbol, point.x, point.y,
-                                 {.priority = 24, .x = command.offset_x_mm, .y = command.offset_y_mm,
-                                  .rotation_degrees = command.rotation_degrees, .max_scale = max_scale,
-                                  .world_units_per_pixel = point.world_units_per_pixel});
+            drawn_symbol |= output.emit(command.symbol, point.x, point.y,
+                                        {.priority = 24, .x = command.offset_x_mm, .y = command.offset_y_mm,
+                                         .rotation_degrees = command.rotation_degrees, .max_scale = max_scale,
+                                         .world_units_per_pixel = point.world_units_per_pixel});
         } else if (!command.text.empty()) {
             drawn |= label(output, point, command, max_scale);
         }
     }
+    if (!drawn_symbol && virtual_aid_type(point)) {
+        Placement placement{.max_scale = max_scale, .world_units_per_pixel = point.world_units_per_pixel};
+        rules.point(point, "VirtualAISAidToNavigation", std::nullopt, 1, 0,
+            [&](std::string_view list) {
+                instructions(list, placement, [&](auto symbol, const auto& options) {
+                    drawn_symbol |= output.emit(symbol, point.x, point.y, options);
+                }, [](auto, auto) {});
+            }, [](auto, auto, auto) {});
+    }
+    drawn |= drawn_symbol;
     if (chart1 && !has_info_symbol && (!get(point, "INFORM").empty() || !get(point, "NINFOM").empty() ||
                                       !get(point, "TXTDSC").empty())) {
         drawn |= output.emit("INFORM01", point.x, point.y,
@@ -1802,6 +2056,7 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
     Rules rules(atlas.catalogue, settings);
     SymbolOutput output{atlas, {}, {}, {}};
     const TopmarkAssociations topmarks(scene.points);
+    const auto light_sectors = sector_groups(scene.points);
     std::unordered_map<std::uint64_t, LightLocation> light_locations;
     for (const auto& point : scene.points) {
         if (point.acronym == "LIGHTS") {
@@ -1823,6 +2078,12 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
     }
 
     std::unordered_set<std::string> diagnostic_rules;
+    struct SignalCaption {
+        const EncPoint* point;
+        float max_scale;
+        std::string text;
+    };
+    std::vector<SignalCaption> paper_signals;
     for (const auto& point : scene.points) {
         rules.set_safety_contour(point.safety_contour >= 0 ? point.safety_contour : settings.safety_contour);
         if (point.motif) {
@@ -1831,7 +2092,7 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
         }
         const auto max_scale = std::max(0.0F, number<float>(get(point, "SCAMIN")).value_or(0));
         if (point.acronym == "NEWOBJ") {
-            chart1_symbols(output, point, max_scale, chart1);
+            chart1_symbols(output, rules, point, max_scale, chart1);
             continue;
         }
         if (point.acronym == "T_HMON") {
@@ -1851,6 +2112,14 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
         }
         const auto topmark = topmarks.shape(point);
         const bool light = point.acronym == "LIGHTS";
+        std::span<const EncPoint* const> additional_sectors;
+        if (light) {
+            const auto group = light_sectors.find(get(point, "PORTRAYAL_SECTOR_GROUP"));
+            if (group != light_sectors.end() && std::ranges::find(group->second, &point) != group->second.end()) {
+                if (group->second.front() != &point) continue;
+                additional_sectors = std::span(group->second).subspan(1);
+            }
+        }
         auto* location = light ? &light_locations.at(position_key(point)) : nullptr;
         const auto* colocated_light = location ? location->neighbor(point) : nullptr;
         PointGeometry geometry(point, atlas, scene, light);
@@ -1858,6 +2127,11 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
         Placement placement{.max_scale = max_scale, .world_units_per_pixel = point.world_units_per_pixel};
         bool symbol_drawn = false;
         bool label_drawn = false;
+        std::string signal_caption;
+        if (settings.paper_annotations) {
+            if (point.acronym == "FOGSIG") signal_caption = paper_fog_caption(point);
+            if (point.acronym == "RTPBCN") signal_caption = paper_racon_caption(point);
+        }
         const auto emit = [&](std::string_view list) {
             instructions(list, placement, [&](auto symbol, const auto& options) {
                 const bool drawn = output.emit(symbol, point.x, point.y, options);
@@ -1871,11 +2145,22 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
             });
         };
         const auto text = [&](std::string_view content, int priority, bool light_description) {
+            if (!signal_caption.empty() && point.acronym == "FOGSIG" && content == "(man)") return;
             const auto first = output.layers[text_layer].size();
             Chart1PointInstruction command{};
             command.text = content;
             command.offset_x_mm = placement.x;
-            command.offset_y_mm = placement.y + placement.text_vertical_offset;
+            auto vertical_offset = placement.text_vertical_offset;
+            if (light_description && !chart1 && vertical_offset != 0.0F) {
+                // Preserve the catalogue's row order with enough room for our
+                // font atlas and the geographic label collision padding.
+                const auto& font = chart1_font_metrics();
+                const float text_height = (font.ascent_mm + font.descent_mm) *
+                                          placement.font_mm / chart1_reference_text_mm;
+                const float row_height = text_height + 2.0F * label_gap / portrayal_pixels_per_mm;
+                vertical_offset *= std::max(1.0F, row_height / chart1_reference_text_mm);
+            }
+            command.offset_y_mm = placement.y + vertical_offset;
             command.horizontal_justification = placement.text_horizontal;
             command.vertical_justification = placement.text_vertical;
             command.text_body_mm = placement.font_mm;
@@ -1895,7 +2180,7 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
         try {
             const auto primitive = point.acronym == "RESARE" || point.acronym == "SWPARE" ? 3 : 1;
             rules.point(point, rule, topmark, primitive, location ? location->descriptions : 0,
-                        emit, text, colocated_light);
+                        emit, text, colocated_light, additional_sectors);
             if (!symbol_drawn && light) {
                 // Sector and major-light arcs are geometric instructions; retain the
                 // catalogue's local light flare on this point-only rendering pass.
@@ -1918,7 +2203,40 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
                             {.max_scale = max_scale, .world_units_per_pixel = point.world_units_per_pixel}, false);
             }
         }
-        output.stats.mapped_points += symbol_drawn || label_drawn ? 1U : 0U;
+        if (symbol_drawn || label_drawn || !signal_caption.empty()) {
+            output.stats.mapped_points += 1 + additional_sectors.size();
+        }
+        if (!signal_caption.empty()) paper_signals.push_back({&point, max_scale, std::move(signal_caption)});
+    }
+
+    // Treat co-located equipment captions as one decluttering footprint so
+    // each encoded horn, whistle or Racon remains visible in the printed stack.
+    const auto signal_key = [](const SignalCaption& caption) {
+        return std::tuple(position_key(*caption.point), caption.max_scale, caption.point->world_units_per_pixel);
+    };
+    std::ranges::stable_sort(paper_signals, {}, signal_key);
+    constexpr float text_size = 2.4F;
+    const auto& metrics = chart1_font_metrics();
+    const float row_pitch = (metrics.ascent_mm + metrics.descent_mm) * text_size / chart1_reference_text_mm +
+                            2 * label_gap / portrayal_pixels_per_mm;
+    for (auto signal = paper_signals.begin(); signal != paper_signals.end();) {
+        const auto position = position_key(*signal->point);
+        float y = -5;
+        while (signal != paper_signals.end() && position_key(*signal->point) == position) {
+            const auto key = signal_key(*signal);
+            const auto first = output.layers[text_layer].size();
+            do {
+                Chart1PointInstruction caption{};
+                caption.text = signal->text;
+                caption.offset_x_mm = 4;
+                caption.offset_y_mm = y;
+                caption.text_body_mm = text_size;
+                label(output, *signal->point, caption, signal->max_scale);
+                y -= row_pitch;
+                ++signal;
+            } while (signal != paper_signals.end() && signal_key(*signal) == key);
+            output.label_footprint(text_layer, first, LabelOrder::other, 0, true);
+        }
     }
 
     layout_labels(output, scene.compilation_scale, chart1);

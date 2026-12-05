@@ -2,10 +2,12 @@
 #include "chart_furniture_data.hpp"
 #include "chart1_patterns.hpp"
 #include "chart1_scene.hpp"
+#include "chart_reference_services.hpp"
 #include "download.hpp"
 #include "enc.hpp"
 #include "feature_info.hpp"
 #include "pdf_export.hpp"
+#include "pdf_tide_tables.hpp"
 #include "portrayal.hpp"
 #include "portrayal_dates.hpp"
 #include "portrayal_settings.hpp"
@@ -72,7 +74,9 @@ struct Options {
     fs::path catalogue;
     fs::path chart1_archive;
     fs::path pdf;
+    fs::path tide_stations;
     PdfLayout pdf_layout{PdfLayout::chart};
+    std::optional<EncOrigin> magnetic_point;
     ChartPalette palette{ChartPalette::day};
     PortrayalOverrides portrayal;
     double pdf_scale{};
@@ -80,6 +84,7 @@ struct Options {
     bool offline{};
     bool prepare_only{};
     bool list_panels{};
+    bool pdf_tables{};
     bool help{};
     unsigned frames{};
 };
@@ -105,6 +110,11 @@ Options
   --pdf-scale N         Export at 1:N scale, for example 14000 for a Chart 1 detail
   --pdf-layout MODE     chart (default), paper (chart with compass and datum notes),
                         or furniture-reference (standalone Chart No. 1 examples)
+  --pdf-magnetic-point LAT,LON
+                        Use the nearest encoded magnetic point in a paper PDF
+  --pdf-tables          Add encoded tide and marina tables and caution notes to a paper PDF
+  --pdf-tide-stations CSV
+                        Add source-supplied station datum and height rows to a paper PDF
   --palette NAME        S-101 day, dusk or night palette (default: day)
   --frames N            Close after N presented frames
   -h, --help            Show this help
@@ -151,6 +161,25 @@ double depth_metres(std::string_view arg, std::string_view value) {
         throw std::invalid_argument(std::string(arg) + " requires a depth between 0 and 100000000 metres");
     }
     return metres == 0 ? 0.0 : metres;
+}
+
+EncOrigin parse_magnetic_point(std::string_view value) {
+    const auto comma = value.find(',');
+    const auto parse = [](std::string_view coordinate, double limit) -> std::optional<double> {
+        if (coordinate.empty()) return {};
+        double degrees{};
+        const auto [end, error] = std::from_chars(coordinate.data(), coordinate.data() + coordinate.size(), degrees);
+        if (error != std::errc{} || end != coordinate.data() + coordinate.size() || !(std::abs(degrees) <= limit)) {
+            return {};
+        }
+        return degrees;
+    };
+    if (comma != std::string_view::npos) {
+        const auto latitude = parse(value.substr(0, comma), 90);
+        const auto longitude = parse(value.substr(comma + 1), 180);
+        if (latitude && longitude) return {*longitude, *latitude};
+    }
+    throw std::invalid_argument("--pdf-magnetic-point requires signed decimal degrees LAT,LON");
 }
 
 bool parse_switch(std::string_view arg, std::string_view value, std::string_view enabled, std::string_view disabled) {
@@ -201,7 +230,7 @@ std::string portrayal_cache_suffix(const PortrayalSettings& settings) {
         << ':' << settings.shallow_contour << ':' << settings.deep_contour
         << ':' << settings.two_shades << settings.shallow_pattern << settings.show_contour_labels
         << settings.simplified_symbols << settings.plain_boundaries << settings.chart_one
-        << settings.shallow_water_dangers
+        << settings.shallow_water_dangers << settings.paper_isogonics << settings.paper_annotations
         << ':' << (settings.data_quality ? (*settings.data_quality ? "on" : "off") : "default");
     if (settings.date_range) {
         out << ':' << settings.date_range->first.time_since_epoch().count()
@@ -259,6 +288,12 @@ Options parse_options(int argc, char** argv) {
             else if (layout == "paper") options.pdf_layout = Options::PdfLayout::paper;
             else if (layout == "furniture-reference") options.pdf_layout = Options::PdfLayout::furniture_reference;
             else throw std::invalid_argument("--pdf-layout requires chart, paper or furniture-reference");
+        } else if (arg == "--pdf-magnetic-point") {
+            options.magnetic_point = parse_magnetic_point(value());
+        } else if (arg == "--pdf-tables") {
+            options.pdf_tables = true;
+        } else if (arg == "--pdf-tide-stations") {
+            options.tide_stations = value();
         } else if (arg == "--pdf-scale") {
             const auto scale = value();
             const auto [end, error] = std::from_chars(scale.data(), scale.data() + scale.size(), options.pdf_scale);
@@ -331,6 +366,10 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.pdf_layout != Options::PdfLayout::chart && options.pdf.empty()) {
         throw std::invalid_argument("--pdf-layout requires --pdf");
+    }
+    if ((options.magnetic_point || options.pdf_tables || !options.tide_stations.empty()) &&
+        options.pdf_layout != Options::PdfLayout::paper) {
+        throw std::invalid_argument("magnetic point selection and supplemental tables require --pdf-layout paper");
     }
     if (options.pdf_layout == Options::PdfLayout::furniture_reference &&
         (source_set || !options.panel.empty() || !options.chart1_archive.empty() || options.pdf_scale != 0)) {
@@ -421,7 +460,10 @@ int run(const Options& options) {
     const bool full_chart1 = cells.size() > 1;
     const auto id = full_chart1 ? "S-57 Chart 1" : cells.front().stem().string();
     const bool chart1 = full_chart1 || std::ranges::find(chart1_panels, canonical_panel(id)) != chart1_panels.end();
-    const auto settings = portrayal_settings(options.portrayal, chart1);
+    auto settings = portrayal_settings(options.portrayal, chart1);
+    const bool paper = options.pdf_layout == Options::PdfLayout::paper;
+    settings.paper_isogonics = paper;
+    settings.paper_annotations = paper;
     auto atlas = load_portrayal_atlas(options.cache / "portrayal", options.catalogue, options.offline, options.palette);
     std::cout << "Portrayal atlas cache " << (atlas.cache_hit ? "hit" : "miss") << " ("
               << atlas.symbols.size() << " entries, " << atlas.image.width << 'x' << atlas.image.height << ")\n";
@@ -444,10 +486,14 @@ int run(const Options& options) {
                   << " (" << stats.unsupported_points << " unsupported points, " << stats.rule_errors
                   << " rule errors, " << stats.missing_symbols << " missing symbols)\n";
         scene.bounds = enc.bounds;
+        scene.origin = enc.origin;
         scene.triangles = std::move(enc.triangles);
         scene.lines = std::move(enc.lines);
         scene.features = std::move(enc.features);
-        if (scene.triangles.empty() && scene.lines.empty() && scene.symbols.empty()) {
+        const bool isogonics = paper && std::ranges::any_of(scene.features, [](const auto& feature) {
+            return feature.acronym == "MAGVAR" && feature.dimension == 1;
+        });
+        if (scene.triangles.empty() && scene.lines.empty() && scene.symbols.empty() && !isogonics) {
             throw std::runtime_error("the selected ENC contains no supported display features");
         }
         if (options.source == Options::Source::local && scene_cache_key(cells, render_version) != key) {
@@ -468,13 +514,28 @@ int run(const Options& options) {
     }
     if (!options.pdf.empty()) {
         std::vector<ChartFurnitureData> furniture;
-        if (options.pdf_layout == Options::PdfLayout::paper) {
+        std::vector<MarinaFacility> marinas;
+        PdfTideTables tides;
+        if (paper) {
             furniture.reserve(cells.size());
             for (const auto& cell : cells) {
                 furniture.push_back(read_chart_furniture_data(cell));
+                if (options.pdf_tables) {
+                    auto facilities = read_marina_facilities(cell);
+                    std::ranges::move(facilities, std::back_inserter(marinas));
+                }
+            }
+            if (options.pdf_tables || !options.tide_stations.empty()) {
+                const auto stream_cells = options.pdf_tables
+                    ? std::span<const fs::path>(cells) : std::span<const fs::path>{};
+                tides = read_pdf_tide_tables(stream_cells, options.tide_stations);
+            }
+            if (options.source == Options::Source::local && scene_cache_key(cells, render_version) != key) {
+                throw std::runtime_error("the ENC changed during paper export; reopen it after the update finishes");
             }
         }
-        export_pdf(options.pdf, scene, atlas, id, options.pdf_scale, furniture);
+        const PdfPaperLayout layout{furniture, options.magnetic_point, &tides, marinas, options.pdf_tables};
+        export_pdf(options.pdf, scene, atlas, id, options.pdf_scale, paper ? &layout : nullptr);
         std::cout << "Wrote vector PDF " << options.pdf.string() << '\n';
     } else if (!options.prepare_only) {
         scene.atlas = std::move(atlas.image);

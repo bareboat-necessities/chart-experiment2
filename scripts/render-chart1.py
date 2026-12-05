@@ -28,6 +28,9 @@ SOURCE_README = "ENC_ROOT/README.TXT"
 S64_URL = "https://iho.int/uploads/user/pubs/standards/s-64/S-64%20Ed%203.0.3_EN_Clean_Final.pdf#page=220"
 RASTER_DPI = 120
 FURNITURE_PDFS = ("furniture-reference", "chart1-paper-example")
+PAPER_ADDITIONS = "chart-no-1-paper-additions.pdf"
+ENC_ADDITIONS = "chart-no-1-enc-additions.pdf"
+FIXTURE_SCRIPTS = Path(__file__).resolve().parent.parent / "tests"
 
 
 @dataclass(frozen=True)
@@ -131,10 +134,10 @@ def check_source(archive, output):
         (output / "source-readme.txt").write_text(readme.replace("\r\n", "\n"), encoding="utf-8")
 
 
-def check_single_vector_page(pdf):
+def check_vector_pdf(pdf, pages=1):
     info = execute(["pdfinfo", pdf])
-    if not re.search(r"^Pages:\s+1\s*$", info, flags=re.MULTILINE):
-        raise RuntimeError(f"{pdf.name} does not have exactly one page")
+    if not re.search(rf"^Pages:\s+{pages}\s*$", info, flags=re.MULTILINE):
+        raise RuntimeError(f"{pdf.name} does not have {pages} pages")
     if len(execute(["pdfimages", "-list", pdf]).splitlines()) != 2:
         raise RuntimeError(f"{pdf.name} contains raster images")
 
@@ -153,7 +156,7 @@ def render_plot(plot, viewer, output):
     # Preprocessing counters are absent when a scene is reused from the cache.
     if re.search(r"\b[1-9]\d* (?:unsupported points|rule errors|missing symbols|fallback geometries)\b", diagnostics):
         raise RuntimeError(f"{stem} reported incomplete portrayal in the corrected fixture; see {log}")
-    check_single_vector_page(pdf)
+    check_vector_pdf(pdf)
     execute(["pdftoppm", "-r", RASTER_DPI, "-singlefile", "-png", pdf, png.with_suffix("")])
     with Image.open(png) as image:
         if all(low == high for low, high in image.convert("RGB").getextrema()):
@@ -175,12 +178,80 @@ def render_furniture(viewer, output):
         pdf = output / "pdf" / f"{name}.pdf"
         png = output / "png" / name
         execute([*command, "--pdf", pdf], output / "logs" / f"{name}.log")
-        check_single_vector_page(pdf)
+        check_vector_pdf(pdf)
         text = " ".join(execute(["pdftotext", "-enc", "UTF-8", "-layout", pdf, "-"]).split())
         for label in labels:
             if label not in text:
                 raise RuntimeError(f"{pdf.name} is missing vector text {label!r}")
         execute(["pdftoppm", "-r", RASTER_DPI, "-singlefile", "-png", pdf, png])
+
+
+def write_fixture(script, *arguments):
+    execute(["python3", FIXTURE_SCRIPTS / script, *arguments])
+
+
+def render_supplement(viewer, output, name, cell, options=(), labels=(), pages=1):
+    pdf = output / "pdf" / f"{name}.pdf"
+    log = output / "logs" / f"{name}.log"
+    execute([*viewer, "--enc", cell, "--pdf-scale", "14000", *options, "--pdf", pdf], log)
+    check_vector_pdf(pdf, pages)
+    text = re.sub(r"\s+", "", execute(["pdftotext", "-enc", "UTF-8", "-raw", pdf, "-"]))
+    for label in labels:
+        if re.sub(r"\s+", "", label) not in text:
+            raise RuntimeError(f"{pdf.name} is missing vector text {label!r}")
+    execute(["pdftoppm", "-r", RASTER_DPI, "-png", pdf, output / "png" / name])
+    return pdf
+
+
+def render_additions(viewer, output):
+    print("Rendering NOAA paper and ENC additions", flush=True)
+    fixtures = output / "fixtures"
+    fixtures.mkdir()
+
+    magnetic = fixtures / "TESTISOG.000"
+    write_fixture("isogonic.py", "--write-example", magnetic)
+    isogonics = render_supplement(
+        viewer, output, "paper-isogonics", magnetic, ("--pdf-layout", "paper"),
+        ("4°15′W (8′E) [2018]", "1°30′E (3.25′W) [2023]", "8°15′E", "Depth conversion"))
+
+    tides = fixtures / "DEMOH30.000"
+    stations = fixtures / "illustrative-stations.csv"
+    write_fixture("tide_tables.py", "--write-example", tides, stations)
+    tables = render_supplement(
+        viewer, output, "paper-tides-and-services", tides,
+        ("--pdf-layout", "paper", "--pdf-tables", "--pdf-tide-stations", stations),
+        ("Tidal station levels", "Tidal stream panels", "0.0 (slack)", "Example Marina", "Bottled gas",
+         "Caution notes", "Illustrative caution area", "CAUTION.TXT"),
+        pages=5)
+
+    light_cell = fixtures / "SECTORS.000"
+    write_fixture("sector_lights.py", "--write-example", light_cell)
+    lights = render_supplement(
+        viewer, output, "enc-linked-sectors", light_cell,
+        labels=("Fl(2) RG 6s12/10M", "Fl(2) W 12s7M"))
+
+    aid_cell = fixtures / "FOGAIS.000"
+    write_fixture("paper_services.py", "services", aid_cell)
+    aids = render_supplement(
+        viewer, output, "enc-fog-and-virtual-ais", aid_cell, ("--pdf-layout", "paper"),
+        ("SIREN Mo(N) 60s", "2.5M", "BELL", "HORN(1) 15s", "WHIS", "RACON (D)"))
+
+    buoy_cell = fixtures / "IALAAB.000"
+    write_fixture("paper_services.py", "lateral", buoy_cell)
+    buoys = render_supplement(viewer, output, "enc-iala-a-and-b", buoy_cell,
+                              ("--symbols", "traditional"), ("A Port hand", "B Starboard hand",
+                                                             "A Preferred to port", "B Preferred to starboard"))
+
+    quality_cell = fixtures / "QUALITY.000"
+    write_fixture("quality_enc.py", "--write-example", quality_cell)
+    quality = render_supplement(viewer, output, "enc-quality-and-seabed", quality_cell,
+                                labels=("fS M/R", "fS M bkSh"))
+
+    return (
+        (PAPER_ADDITIONS, (output / "pdf" / "chart1-paper-example.pdf", isogonics, tables), 7),
+        (ENC_ADDITIONS, (output / "pdf" / "plot-06.pdf", output / "pdf" / "plot-07.pdf",
+                         quality, lights, aids, buoys), 6),
+    )
 
 
 def check_variants(output):
@@ -309,7 +380,9 @@ def write_report(output, rows, revision, binary_sha):
         "of a vector PDF and a 120 DPI PNG rasterized from that PDF. The checks confirm the cell counts, "
         "distinct buoy styles and palettes, the scale-dependent buoyage directions, "
         "and the default NEWOBJ examples in plot 3. Two supplementary vector pages exercise the "
-        "NOAA-style compass rose and datum diagram, and the same paper layout with encoded Chart 1 data."
+        "NOAA-style compass rose and datum diagram, and the same paper layout with encoded Chart 1 data. "
+        "The paper and ENC additions booklets exercise geographic borders, isogonics, tide and marina "
+        "tables, caution notes, bathymetric quality, linked light sectors, fog, virtual AIS and IALA marks."
     )
     review = (
         f"{reference_count} external reference PNGs were supplied for review. "
@@ -378,6 +451,8 @@ Experiment 2 has no independent switches for S-52 display category, text groups,
 information or document highlights. The renders use the viewer’s built-in Chart 1 behavior for those items.</p>
 <p><a href="contact-sheet.png">Contact sheet</a> · <a href="manifest.tsv">Manifest</a> ·
 <a href="downloads/chart-no-1-furniture.pdf">Compass rose and chart datum examples</a> ·
+<a href="downloads/{PAPER_ADDITIONS}">Paper chart additions</a> ·
+<a href="downloads/{ENC_ADDITIONS}">ENC portrayal additions</a> ·
 <a href="source-readme.txt">Corrected exchange set README</a> ·
 <a href="{SOURCE_URL}">IHO source ZIP</a> · <a href="{S64_URL}">IHO comparison procedure</a></p>
 <p>Revision <code>{html.escape(revision)}</code><br>
@@ -387,7 +462,7 @@ Executable SHA-256 <code>{binary_sha}</code><br>Chart ZIP SHA-256 <code>{SOURCE_
 ''', encoding="utf-8")
 
 
-def make_pdf_downloads(output, revision):
+def make_pdf_downloads(output, revision, additions):
     downloads = output / "downloads"
     downloads.mkdir()
     plots = [output / "pdf" / f"{plot.name}.pdf" for plot in PLOTS]
@@ -397,16 +472,19 @@ def make_pdf_downloads(output, revision):
     pages = [plot for plot in plots if plot != composite]
     booklet = downloads / "ecdis-chart-1.pdf"
     execute(["pdfunite", *pages, booklet])
-    if not re.search(rf"^Pages:\s+{len(pages)}\s*$", execute(["pdfinfo", booklet]), flags=re.MULTILINE):
-        raise RuntimeError("The ECDIS Chart 1 booklet is missing pages")
-    if len(execute(["pdfimages", "-list", booklet]).splitlines()) != 2:
-        raise RuntimeError("The ECDIS Chart 1 booklet contains raster images")
+    check_vector_pdf(booklet, len(pages))
 
     furniture = [output / "pdf" / f"{name}.pdf" for name in FURNITURE_PDFS]
     execute(["pdfunite", *furniture, downloads / "chart-no-1-furniture.pdf"])
+    for name, components, count in additions:
+        pdf = downloads / name
+        execute(["pdfunite", *components, pdf])
+        check_vector_pdf(pdf, count)
     with zipfile.ZipFile(downloads / "chart-1-pdfs.zip", "w", compression=zipfile.ZIP_DEFLATED) as bundle:
         for path in (*plots, *furniture, output / "manifest.tsv", output / "source-readme.txt"):
             bundle.write(path, path.relative_to(output))
+        for name, _, _ in additions:
+            bundle.write(downloads / name, f"pdf/{name}")
         bundle.writestr("provenance.txt", f"Renderer revision: {revision}\n"
                         f"IHO exchange set: {SOURCE_URL}\nExchange set SHA-256: {SOURCE_SHA256}\n")
 
@@ -440,11 +518,12 @@ def main():
     reference_metadata = read_reference_metadata(args.reference_dir)
 
     binary = args.viewer.resolve(strict=True)
-    viewer = [binary, "--cache-dir", cache, "--chart1-archive", archive]
+    base_viewer = [binary, "--cache-dir", cache]
     if args.catalogue:
-        viewer.extend(["--catalogue", args.catalogue.resolve()])
+        base_viewer.extend(["--catalogue", args.catalogue.resolve()])
     if args.offline:
-        viewer.append("--offline")
+        base_viewer.append("--offline")
+    viewer = [*base_viewer, "--chart1-archive", archive]
     listed = execute([*viewer, "--list-panels"])
     (output / "logs" / "panels.log").write_text(listed, encoding="utf-8")
     cells = re.findall(r"^(AA[45]C1[A-Z0-9]{3})(?: |$)", listed, flags=re.MULTILINE)
@@ -459,13 +538,14 @@ def main():
     check_newobj_defaults(output)
     check_buoyage_directions(output)
     render_furniture(viewer, output)
+    additions = render_additions(base_viewer, output)
     port_text = execute(["pdftotext", "-layout", output / "pdf" / "plot-05.pdf", "-"])
     port_labels = {line.strip() for line in port_text.splitlines()}
     if not {"Distance mark", "Distance point with no mark"} <= port_labels:
         raise RuntimeError("The port distance-mark labels overlap or are missing")
     make_contact_sheet(output)
     write_report(output, rows, args.revision, sha256(binary))
-    make_pdf_downloads(output, args.revision)
+    make_pdf_downloads(output, args.revision, additions)
 
 
 if __name__ == "__main__":

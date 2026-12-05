@@ -108,6 +108,8 @@ fi
 check_vector_pdf depths-panel 'quality of data' --panel AA5C1HIO
 check_vector_pdf depths-paper 'Magnetic variation unavailable' --panel AA5C1HIO --pdf-layout paper
 grep -Fq 'Sounding datum (depths)' "$work_dir/depths-paper-text.log"
+grep -Eq '°.*[NS]' "$work_dir/depths-paper-text.log"
+grep -Eq '°.*[EW]' "$work_dir/depths-paper-text.log"
 if grep -Fq 'MAGNETIC' "$work_dir/depths-paper-text.log"; then
     printf '%s\n' 'The paper layout drew a magnetic ring without encoded magnetic variation' >&2
     exit 1
@@ -121,6 +123,8 @@ check_portrayals_differ depths-panel depths-no-labels 'Optional contour labels o
 check_vector_pdf depths-shallow-pattern 'quality of data' --panel AA5C1HIO --shallow-pattern on
 check_portrayals_differ depths-panel depths-shallow-pattern 'Shallow pattern on and off' 500
 "${CHART_TEST_PYTHON:-python3}" "$test_dir/shallow_pattern.py" "$viewer" "$cache_dir" "$work_dir"
+"${CHART_TEST_PYTHON:-python3}" "$test_dir/isogonic.py" "$viewer" "$cache_dir" "$work_dir"
+"${CHART_TEST_PYTHON:-python3}" "$test_dir/sector_lights.py" --check "$viewer" "$cache_dir" "$work_dir"
 check_vector_pdf route-panel '090 deg' --panel AA5C1MOO --pdf-scale 14000
 check_vector_pdf aids-panel 'LFl W 10s' --panel AA5C1PRS --pdf-scale 14000
 grep -Fq '311 deg' "$work_dir/aids-panel-text.log"
