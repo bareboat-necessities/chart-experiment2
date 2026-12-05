@@ -1,4 +1,5 @@
 #include "cache.hpp"
+#include "chart_furniture_data.hpp"
 #include "chart1_patterns.hpp"
 #include "chart1_scene.hpp"
 #include "download.hpp"
@@ -62,6 +63,7 @@ struct PortrayalOverrides {
 
 struct Options {
     enum class Source { chart1, noaa, local, url };
+    enum class PdfLayout { chart, paper, furniture_reference };
     Source source = Source::chart1;
     std::string input;
     std::string panel;
@@ -70,6 +72,7 @@ struct Options {
     fs::path catalogue;
     fs::path chart1_archive;
     fs::path pdf;
+    PdfLayout pdf_layout{PdfLayout::chart};
     ChartPalette palette{ChartPalette::day};
     PortrayalOverrides portrayal;
     double pdf_scale{};
@@ -100,6 +103,8 @@ Options
   --prepare-only        Build or check the cache without opening a window
   --pdf FILE            Export the selected chart as a vector PDF and exit
   --pdf-scale N         Export at 1:N scale, for example 14000 for a Chart 1 detail
+  --pdf-layout MODE     chart (default), paper (chart with compass and datum notes),
+                        or furniture-reference (standalone Chart No. 1 examples)
   --palette NAME        S-101 day, dusk or night palette (default: day)
   --frames N            Close after N presented frames
   -h, --help            Show this help
@@ -248,6 +253,12 @@ Options parse_options(int argc, char** argv) {
             options.prepare_only = true;
         } else if (arg == "--pdf") {
             options.pdf = value();
+        } else if (arg == "--pdf-layout") {
+            const auto layout = value();
+            if (layout == "chart") options.pdf_layout = Options::PdfLayout::chart;
+            else if (layout == "paper") options.pdf_layout = Options::PdfLayout::paper;
+            else if (layout == "furniture-reference") options.pdf_layout = Options::PdfLayout::furniture_reference;
+            else throw std::invalid_argument("--pdf-layout requires chart, paper or furniture-reference");
         } else if (arg == "--pdf-scale") {
             const auto scale = value();
             const auto [end, error] = std::from_chars(scale.data(), scale.data() + scale.size(), options.pdf_scale);
@@ -318,11 +329,18 @@ Options parse_options(int argc, char** argv) {
     if (options.pdf_scale != 0 && options.pdf.empty()) {
         throw std::invalid_argument("--pdf-scale requires --pdf");
     }
+    if (options.pdf_layout != Options::PdfLayout::chart && options.pdf.empty()) {
+        throw std::invalid_argument("--pdf-layout requires --pdf");
+    }
+    if (options.pdf_layout == Options::PdfLayout::furniture_reference &&
+        (source_set || !options.panel.empty() || !options.chart1_archive.empty() || options.pdf_scale != 0)) {
+        throw std::invalid_argument("the furniture-reference PDF uses its own examples and page scale");
+    }
     if (!options.feature_info.empty() &&
         (!options.pdf.empty() || options.prepare_only || options.list_panels || options.frames != 0)) {
         throw std::invalid_argument("--feature-info is mutually exclusive with --pdf, --prepare-only, --list-panels and --frames");
     }
-    if (!options.help && options.cache.empty()) {
+    if (!options.help && options.cache.empty() && options.pdf_layout != Options::PdfLayout::furniture_reference) {
         options.cache = default_cache_directory();
     }
     return options;
@@ -390,6 +408,11 @@ int run(const Options& options) {
         std::cout << usage;
         return 0;
     }
+    if (options.pdf_layout == Options::PdfLayout::furniture_reference) {
+        export_pdf_furniture_reference(options.pdf);
+        std::cout << "Wrote vector PDF " << options.pdf.string() << '\n';
+        return 0;
+    }
     const auto started = std::chrono::steady_clock::now();
     const auto cells = select_cells(options);
     if (options.list_panels) {
@@ -444,7 +467,14 @@ int run(const Options& options) {
         return 0;
     }
     if (!options.pdf.empty()) {
-        export_pdf(options.pdf, scene, atlas, id, options.pdf_scale);
+        std::vector<ChartFurnitureData> furniture;
+        if (options.pdf_layout == Options::PdfLayout::paper) {
+            furniture.reserve(cells.size());
+            for (const auto& cell : cells) {
+                furniture.push_back(read_chart_furniture_data(cell));
+            }
+        }
+        export_pdf(options.pdf, scene, atlas, id, options.pdf_scale, furniture);
         std::cout << "Wrote vector PDF " << options.pdf.string() << '\n';
     } else if (!options.prepare_only) {
         scene.atlas = std::move(atlas.image);

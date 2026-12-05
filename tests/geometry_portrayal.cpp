@@ -12,7 +12,7 @@
 
 namespace {
 
-enum Primitive { curve = 2, surface = 3 };
+enum Primitive { point = 1, curve = 2, surface = 3 };
 
 void expect_light_and_fog_symbols(const std::filesystem::path& catalogue) {
     chart::PortrayalAtlas atlas{};
@@ -76,6 +76,33 @@ void expect(chart::S101GeometryPortrayal& portrayal, const chart::EncPoint& feat
     }
 }
 
+void expect_hydrography_symbols(chart::S101GeometryPortrayal& portrayal) {
+    const chart::EncPoint radio{0, 0, "RDOCAL", {{"TRAFIC", "1"}, {"ORIENT", "90"},
+                                                {"COMCHA", "74"}, {"OBJNAM", "13"}}};
+    expect(portrayal, radio, point, {"Rotation:GeographicCRS,90", "PointInstruction:RDOCAL02",
+                                    "TextInstruction:Nr 13", "TextInstruction:ch 74"});
+    expect(portrayal, radio, curve, {"SimpleLineStyle:dash,0.32,TRFCD", "PointInstruction:RDOCAL02",
+                                    "TextInstruction:ch 74"});
+    expect(portrayal, {0, 0, "RDOCAL", {{"TRAFIC", "4"}, {"ORIENT", "90"}}}, curve,
+           {"PointInstruction:RDOCAL03"});
+    expect(portrayal, {0, 0, "RDOCAL", {{"TRAFIC", "1"}}}, point, {"PointInstruction:RCLDEF01"});
+
+    const chart::EncPoint foul_ground{0, 0, "OBSTRN", {{"CATOBS", "7"}}};
+    expect(portrayal, foul_ground, point, {"PointInstruction:FOULGND1"});
+    expect(portrayal, foul_ground, surface,
+           {"PointInstruction:FOULGD51", "SimpleLineStyle:dash,0.32,CHGRD"});
+    expect(portrayal, foul_ground, curve, {}, {"PointInstruction:FOULGND1", "PointInstruction:FOULGD51"});
+
+    const chart::EncPoint seagrass{0, 0, "WEDKLP", {{"CATWED", "3"}}};
+    expect(portrayal, seagrass, point, {"PointInstruction:SEAGRASS"});
+    expect(portrayal, seagrass, surface, {"PointInstruction:SEAGRASS", "SimpleLineStyle:dash,0.32,CHGRF"});
+    expect(portrayal, {0, 0, "OSPARE", {{"CATPRA", "9"}}}, surface, {"PointInstruction:WNDFRM52"});
+    expect(portrayal, {0, 0, "OSPARE", {{"CATPRA", "8"}}}, surface, {"PointInstruction:TNKFRM"});
+    expect(portrayal, {0, 0, "OSPARE", {{"INFORM", "Wave farm"}}}, surface, {"PointInstruction:RENERG51"});
+    expect(portrayal, {0, 0, "OSPARE", {{"INFORM", "Current farm"}}}, surface, {"PointInstruction:RENERG51"});
+    expect(portrayal, {0, 0, "OSPARE", {}}, surface, {"PointInstruction:CTYARE51"});
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -84,8 +111,14 @@ int main(int argc, char** argv) try {
     }
     expect_light_and_fog_symbols(argv[1]);
     chart::S101GeometryPortrayal portrayal(argv[1], chart::PortrayalSettings{});
+    expect_hydrography_symbols(portrayal);
     expect(portrayal, {0, 0, "COALNE", {{"QUAPOS", "2"}}}, curve, {"LineInstruction:LOWACC21"});
     expect(portrayal, {0, 0, "COALNE", {}}, curve, {"SimpleLineStyle:solid,0.32,CSTLN"});
+    expect(portrayal, {0, 0, "ICEARE", {}}, surface,
+           {"ColorFill:NODTA,0.5", "AreaFillReference:ICEARE04", "SimpleLineStyle:dash,0.32,CHGRD"});
+    expect(portrayal, {0, 0, "FNCLNE", {{"CONVIS", "1"}}}, curve, {"SimpleLineStyle:solid,0.32,CHBLK"});
+    expect(portrayal, {0, 0, "FNCLNE", {{"CONVIS", "2"}}}, curve, {"SimpleLineStyle:solid,0.32,LANDF"});
+    expect(portrayal, {0, 0, "OILBAR", {}}, curve, {"SimpleLineStyle:dash,0.32,CHBLK"});
     expect(portrayal, {0, 0, "PIPOHD", {{"VERCLR", "20"}}}, curve, {"TextInstruction:clr 20.0"});
     expect(portrayal, {0, 0, "FERYRT", {{"CATFRY", "1"}}}, curve, {"LineInstruction:FERYRT01"});
     expect(portrayal, {0, 0, "FERYRT", {{"CATFRY", "2"}}}, curve, {"LineInstruction:FERYRT02"});
@@ -106,6 +139,12 @@ int main(int argc, char** argv) try {
     expect(portrayal, {0, 0, "LOCMAG", {}}, curve, {"PointInstruction:LOCMAG01"}, {"TextInstruction:"});
     expect(portrayal, {0, 0, "LOCMAG", {{"VALLMA", "120"}}}, curve,
            {"PointInstruction:LOCMAG01", "TextInstruction:(2°)"});
+    const chart::EncPoint magnetic_variation{0, 0, "MAGVAR",
+                                              {{"RYRMGV", "2018"}, {"VALACM", "8"}, {"VALMAG", "-4.25"}}};
+    expect(portrayal, magnetic_variation, point, {"PointInstruction:MAGVAR01", "TextInstruction:-4.250"});
+    expect(portrayal, magnetic_variation, curve, {"SimpleLineStyle:solid,0.64,CHMGF",
+                                                "PointInstruction:MAGVAR51", "TextInstruction:varn -4.25"});
+    expect(portrayal, magnetic_variation, surface, {"PointInstruction:MAGVAR51"}, {"TextInstruction:"});
     expect(portrayal, {0, 0, "RECTRC", {{"ORIENT", "90"}}}, surface,
            {"SimpleLineStyle:dash,0.32,CHGRD", "PointInstruction:RECDEF51"}, {"TextInstruction:"});
     chart::PortrayalSettings symbolized;
@@ -128,6 +167,43 @@ int main(int argc, char** argv) try {
            {"TextInstruction:V.clr cl  3.0", "TextInstruction:V.clr op ∞"});
     expect(portrayal, {0, 0, "BRIDGE", {{"CATBRG", "5"}, {"VERCCL", "3"}, {"VERCOP", ""}}}, curve,
            {"TextInstruction:V.clr cl  3.0"}, {"∞"});
+
+    expect(portrayal, {0, 0, "NAVLNE", {{"CATNAV", "1"}, {"ORIENT", "5"}}}, curve,
+           {"SimpleLineStyle:dash,0.32,CHGRD", "TextInstruction:005 deg"});
+    expect(portrayal, {0, 0, "NAVLNE", {{"CATNAV", "2"}, {"ORIENT", "270"}}}, curve,
+           {"SimpleLineStyle:dash,0.32,CHGRD", "TextInstruction:270 deg"});
+    expect(portrayal, {0, 0, "NAVLNE", {{"CATNAV", "1"}}}, curve,
+           {"SimpleLineStyle:dash,0.32,CHGRD"}, {"TextInstruction:"});
+
+    expect(portrayal, {0, 0, "STSLNE", {}}, curve, {"SimpleLineStyle:dash,0.32,CHGRF"});
+    for (const auto* acronym : {"CONZNE", "COSARE", "EXEZNE", "FSHZNE", "TESARE"}) {
+        expect(portrayal, {0, 0, acronym, {}}, surface, {"SimpleLineStyle:dash,0.64,CHGRF"});
+    }
+    expect(portrayal, {0, 0, "CUSZNE", {}}, surface, {"SimpleLineStyle:dash,0.32,CHGRF"});
+    expect(portrayal, {0, 0, "HRBARE", {}}, surface, {"SimpleLineStyle:dash,0.64,CHGRD"});
+    expect(tracks, {0, 0, "HRBARE", {}}, surface, {"LineInstruction:NAVARE51"});
+
+    expect(portrayal, {0, 0, "BOYSPP", {{"BOYSHP", "4"}, {"CATSPM", "(1:27)"},
+                                       {"COLOUR", "(2:6,5)"}, {"COLPAT", "(1:2)"}}}, point,
+           {"PointInstruction:BOYNDM02"});
+    expect(portrayal, {0, 0, "BOYSPP", {{"BOYSHP", "5"}, {"CATSPM", "27"},
+                                       {"COLOUR", "5,6"}, {"COLPAT", "2"}}}, point,
+           {"PointInstruction:BOYNDM02"});
+    expect(portrayal, {0, 0, "BOYSPP", {{"BOYSHP", "5"}, {"CATSPM", "27"},
+                                       {"COLOUR", "5,6"}, {"COLPAT", "1"}}}, point,
+           {"PointInstruction:BOYSPP35"}, {"PointInstruction:BOYNDM02"});
+    expect(portrayal, {0, 0, "SMCFAC", {{"CATSCF", "(1:29)"}}}, point,
+           {"PointInstruction:BOYMOR11"}, {"PointInstruction:SMCFAC02"});
+    expect(portrayal, {0, 0, "SMCFAC", {{"CATSCF", "29"}}}, surface,
+           {"ColorFill:CHBRN", "PointInstruction:SMCFAC02"}, {"PointInstruction:BOYMOR11"});
+    expect(portrayal, {0, 0, "SMCFAC", {{"CATSCF", "2"}}}, point, {"PointInstruction:SMCFAC02"});
+
+    expect(portrayal, {0, 0, "LIGHTS", {{"CATLIT", "(1:16)"}, {"ORIENT", "270"},
+                                       {"COLOUR", "6"}, {"VALNMR", "4"}}}, point,
+           {"PointInstruction:MOIRE01", "TextInstruction:270 deg"});
+    expect(portrayal, {0, 0, "LIGHTS", {{"CATLIT", "1"}, {"ORIENT", "270"},
+                                       {"COLOUR", "6"}, {"VALNMR", "4"}}}, point,
+           {"TextInstruction:270 deg"}, {"PointInstruction:MOIRE01"});
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

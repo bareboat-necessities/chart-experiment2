@@ -1,5 +1,6 @@
 #include "pdf_export.hpp"
 
+#include "pdf_chart_furniture.hpp"
 #include "pdf_symbols.hpp"
 #include "scene.hpp"
 
@@ -261,20 +262,14 @@ void draw_symbols(cairo_t* context, const Page& page, const std::vector<SymbolIn
     }
 }
 
-} // namespace
-
-void export_pdf(const std::filesystem::path& destination, const RenderScene& scene,
-                const PortrayalAtlas& atlas, std::string_view title, double scale_denominator) {
-    if (scene.triangles.size() % 3 != 0 || scene.lines.size() % 2 != 0) {
-        throw std::runtime_error("Cannot export an incomplete chart geometry batch");
-    }
-    auto page = fit_page(scene.bounds, scale_denominator);
-    extend_page_for_symbols(page, scene.symbols);
+template <typename Draw>
+void write_pdf(const std::filesystem::path& destination, double width, double height,
+               std::string_view title, Draw draw) {
     PdfFile file(destination);
     {
         using Surface = std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)>;
         using Context = std::unique_ptr<cairo_t, decltype(&cairo_destroy)>;
-        const Surface surface(cairo_pdf_surface_create_for_stream(PdfFile::write, &file, page.width, page.height),
+        const Surface surface(cairo_pdf_surface_create_for_stream(PdfFile::write, &file, width, height),
                               &cairo_surface_destroy);
         check_cairo(cairo_surface_status(surface.get()));
         const std::string document_title(title);
@@ -283,18 +278,51 @@ void export_pdf(const std::filesystem::path& destination, const RenderScene& sce
         const Context context(cairo_create(surface.get()), &cairo_destroy);
         check_cairo(cairo_status(context.get()));
 
-        set_color(context.get(), scene.background);
-        cairo_paint(context.get());
-        draw_triangles(context.get(), page, scene.triangles);
-        draw_lines(context.get(), page, scene.lines);
-        draw_symbols(context.get(), page, scene.symbols, atlas);
-
+        draw(context.get());
         cairo_show_page(context.get());
         check_cairo(cairo_status(context.get()));
         cairo_surface_finish(surface.get());
         check_cairo(cairo_surface_status(surface.get()));
     }
     file.publish(destination);
+}
+
+} // namespace
+
+void export_pdf(const std::filesystem::path& destination, const RenderScene& scene,
+                const PortrayalAtlas& atlas, std::string_view title, double scale_denominator,
+                std::span<const ChartFurnitureData> furniture) {
+    if (scene.triangles.size() % 3 != 0 || scene.lines.size() % 2 != 0) {
+        throw std::runtime_error("Cannot export an incomplete chart geometry batch");
+    }
+    auto page = fit_page(scene.bounds, scale_denominator);
+    extend_page_for_symbols(page, scene.symbols);
+    const double width = page.width + (furniture.empty() ? 0 : pdf_furniture_sidebar_width);
+    const double height = furniture.empty() ? page.height : std::max(page.height, pdf_furniture_minimum_height);
+    if (width > maximum_pdf_page_side) {
+        throw std::invalid_argument("PDF page scale with chart furniture is outside the supported range");
+    }
+    write_pdf(destination, width, height, title, [&](cairo_t* context) {
+        if (!furniture.empty()) {
+            cairo_save(context);
+            cairo_rectangle(context, 0, 0, page.width, page.height);
+            cairo_clip(context);
+        }
+        set_color(context, scene.background);
+        cairo_paint(context);
+        draw_triangles(context, page, scene.triangles);
+        draw_lines(context, page, scene.lines);
+        draw_symbols(context, page, scene.symbols, atlas);
+        if (!furniture.empty()) {
+            cairo_restore(context);
+            draw_pdf_chart_furniture(context, page.width, page.height, page.scale, title, furniture);
+        }
+    });
+}
+
+void export_pdf_furniture_reference(const std::filesystem::path& destination) {
+    write_pdf(destination, pdf_furniture_reference_width, pdf_furniture_reference_height,
+              "U.S. Chart No. 1 | Compass rose and chart datums", draw_pdf_furniture_reference);
 }
 
 } // namespace chart
