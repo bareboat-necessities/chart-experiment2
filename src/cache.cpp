@@ -20,13 +20,16 @@ namespace fs = std::filesystem;
 namespace chart {
 namespace {
 
-constexpr std::array<char, 8> magic{'C', 'H', 'A', 'R', 'T', '2', '\0', '\3'};
+constexpr std::array<char, 8> magic{'C', 'H', 'A', 'R', 'T', '2', '\0', '\4'};
 using Checksum = std::array<unsigned char, 32>;
+using Counts = std::array<std::uint64_t, 4>;
 constexpr std::uint64_t max_cache_bytes = 512ULL * 1024 * 1024;
-constexpr std::uint64_t header_bytes = magic.size() + sizeof(ChartBounds) + 3 * sizeof(std::uint64_t);
+constexpr std::uint64_t header_bytes = magic.size() + sizeof(ChartBounds) + sizeof(Counts);
+constexpr std::uint64_t minimum_feature_bytes = sizeof(ChartBounds) + sizeof(float) + sizeof(std::uint8_t) +
+    5 * sizeof(std::uint32_t);
 static_assert(std::endian::native == std::endian::little);
 static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4);
-static_assert(sizeof(ChartBounds) == 16 && sizeof(ChartVertex) == 12 && sizeof(SymbolInstance) == 52);
+static_assert(sizeof(ChartBounds) == 16 && sizeof(ChartVertex) == 12 && sizeof(SymbolInstance) == 64);
 
 class Digest {
 public:
@@ -85,6 +88,18 @@ Checksum scene_checksum(const RenderScene& scene) {
     append(scene.triangles);
     append(scene.lines);
     append(scene.symbols);
+    const auto feature_count = static_cast<std::uint64_t>(scene.features.size());
+    digest.append(&feature_count, sizeof(feature_count));
+    for (const auto& feature : scene.features) {
+        digest.append(&feature.bounds, sizeof(feature.bounds));
+        digest.append(&feature.max_scale, sizeof(feature.max_scale));
+        digest.append(&feature.dimension, sizeof(feature.dimension));
+        digest.append(feature.acronym);
+        digest.append(feature.name);
+        digest.append(feature.source_cell);
+        digest.append(feature.attributes);
+        append(feature.geometry);
+    }
     return digest.finish();
 }
 
@@ -115,9 +130,19 @@ bool valid_bounds(const ChartBounds& bounds) {
            bounds.max_x > bounds.min_x && bounds.max_y > bounds.min_y;
 }
 
-std::optional<std::uint64_t> scene_byte_count(const std::array<std::uint64_t, 3>& counts) {
-    constexpr std::array<std::uint64_t, 3> strides{sizeof(ChartVertex), sizeof(ChartVertex), sizeof(SymbolInstance)};
-    if (counts[0] % 3 != 0 || counts[1] % 2 != 0) {
+bool valid_feature(const FeatureInfo& feature) {
+    const auto& bounds = feature.bounds;
+    return std::isfinite(bounds.min_x) && std::isfinite(bounds.min_y) &&
+        std::isfinite(bounds.max_x) && std::isfinite(bounds.max_y) &&
+        bounds.min_x <= bounds.max_x && bounds.min_y <= bounds.max_y &&
+        std::isfinite(feature.max_scale) && feature.max_scale >= 0 && feature.dimension <= 2 &&
+        !feature.acronym.empty() && !feature.geometry.empty();
+}
+
+std::optional<std::uint64_t> minimum_scene_byte_count(const Counts& counts) {
+    constexpr std::array<std::uint64_t, 4> strides{
+        sizeof(ChartVertex), sizeof(ChartVertex), sizeof(SymbolInstance), minimum_feature_bytes};
+    if (counts[0] % 3 != 0 || counts[1] % 2 != 0 || counts[3] > max_cache_bytes / sizeof(FeatureInfo)) {
         return std::nullopt;
     }
     auto size = header_bytes + sizeof(Checksum);
@@ -128,6 +153,42 @@ std::optional<std::uint64_t> scene_byte_count(const std::array<std::uint64_t, 3>
         size += counts[i] * strides[i];
     }
     return size;
+}
+
+template <typename Bytes>
+bool read_sized(std::istream& in, Bytes& data, std::uint64_t& payload_remaining) {
+    std::uint32_t count{};
+    if (!read(in, &count) || count > payload_remaining) {
+        return false;
+    }
+    data.resize(count);
+    payload_remaining -= count;
+    return read(in, data.data(), data.size());
+}
+
+bool read_feature(std::istream& in, FeatureInfo& feature, std::uint64_t& payload_remaining) {
+    return read(in, &feature.bounds) && read(in, &feature.max_scale) && read(in, &feature.dimension) &&
+        read_sized(in, feature.acronym, payload_remaining) && read_sized(in, feature.name, payload_remaining) &&
+        read_sized(in, feature.source_cell, payload_remaining) && read_sized(in, feature.attributes, payload_remaining) &&
+        read_sized(in, feature.geometry, payload_remaining) && valid_feature(feature);
+}
+
+template <typename Bytes>
+void write_sized(std::ostream& out, const Bytes& data) {
+    const auto count = static_cast<std::uint32_t>(data.size());
+    write(out, &count);
+    write(out, data.data(), data.size());
+}
+
+void write_feature(std::ostream& out, const FeatureInfo& feature) {
+    write(out, &feature.bounds);
+    write(out, &feature.max_scale);
+    write(out, &feature.dimension);
+    write_sized(out, feature.acronym);
+    write_sized(out, feature.name);
+    write_sized(out, feature.source_cell);
+    write_sized(out, feature.attributes);
+    write_sized(out, feature.geometry);
 }
 
 void hash_cell(Digest& digest, const fs::path& cell) {
@@ -186,20 +247,34 @@ std::optional<RenderScene> read_scene_cache(const fs::path& file) {
     }
     std::ifstream in(file, std::ios::binary);
     std::array<char, magic.size()> signature{};
-    std::array<std::uint64_t, 3> counts{};
+    Counts counts{};
     RenderScene scene;
     if (!read(in, signature.data(), signature.size()) || signature != magic ||
-        !read(in, &scene.bounds) || !valid_bounds(scene.bounds) || !read(in, counts.data(), counts.size()) ||
-        scene_byte_count(counts) != bytes) {
+        !read(in, &scene.bounds) || !valid_bounds(scene.bounds) || !read(in, counts.data(), counts.size())) {
+        return std::nullopt;
+    }
+    const auto minimum_bytes = minimum_scene_byte_count(counts);
+    if (!minimum_bytes || *minimum_bytes > bytes) {
         return std::nullopt;
     }
 
     scene.triangles.resize(counts[0]);
     scene.lines.resize(counts[1]);
     scene.symbols.resize(counts[2]);
-    Checksum checksum{};
     if (!read(in, scene.triangles.data(), scene.triangles.size()) || !read(in, scene.lines.data(), scene.lines.size()) ||
-        !read(in, scene.symbols.data(), scene.symbols.size()) || !read(in, &checksum) ||
+        !read(in, scene.symbols.data(), scene.symbols.size())) {
+        return std::nullopt;
+    }
+    auto payload_remaining = bytes - *minimum_bytes;
+    for (std::uint64_t i = 0; i < counts[3]; ++i) {
+        FeatureInfo feature;
+        if (!read_feature(in, feature, payload_remaining)) {
+            return std::nullopt;
+        }
+        scene.features.push_back(std::move(feature));
+    }
+    Checksum checksum{};
+    if (payload_remaining != 0 || !read(in, &checksum) ||
         in.peek() != std::char_traits<char>::eof() || checksum != scene_checksum(scene)) {
         return std::nullopt;
     }
@@ -207,9 +282,19 @@ std::optional<RenderScene> read_scene_cache(const fs::path& file) {
 }
 
 void write_scene_cache(const fs::path& file, const RenderScene& scene) {
-    const std::array<std::uint64_t, 3> counts{scene.triangles.size(), scene.lines.size(), scene.symbols.size()};
-    if (!valid_bounds(scene.bounds) || !scene_byte_count(counts)) {
+    const Counts counts{scene.triangles.size(), scene.lines.size(), scene.symbols.size(), scene.features.size()};
+    const auto minimum_bytes = minimum_scene_byte_count(counts);
+    if (!valid_bounds(scene.bounds) || !minimum_bytes) {
         throw std::runtime_error("chart scene exceeds its cache format limits");
+    }
+    auto remaining = max_cache_bytes - *minimum_bytes;
+    for (const auto& feature : scene.features) {
+        const auto payload = feature.acronym.size() + feature.name.size() + feature.source_cell.size() +
+            feature.attributes.size() + feature.geometry.size();
+        if (!valid_feature(feature) || payload > remaining) {
+            throw std::runtime_error("chart feature data exceeds its cache format limits");
+        }
+        remaining -= payload;
     }
 
     fs::create_directories(file.parent_path());
@@ -229,6 +314,9 @@ void write_scene_cache(const fs::path& file, const RenderScene& scene) {
         write(out, scene.triangles.data(), scene.triangles.size());
         write(out, scene.lines.data(), scene.lines.size());
         write(out, scene.symbols.data(), scene.symbols.size());
+        for (const auto& feature : scene.features) {
+            write_feature(out, feature);
+        }
         const auto checksum = scene_checksum(scene);
         write(out, &checksum);
         out.close();

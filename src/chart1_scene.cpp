@@ -217,6 +217,7 @@ public:
         scene.lines = clip_primitives<2>(scene.lines);
         std::erase_if(scene.points, [&](const auto& point) { return !covers(point); });
         std::erase_if(scene.soundings, [&](const auto& point) { return !covers(point); });
+        scene.features = clip_features(scene.features);
     }
 
 private:
@@ -231,6 +232,47 @@ private:
     bool covers(const Point& point) const {
         const auto geometry = checked(context_, GEOSGeom_createPointFromXY_r(context_, point.x, point.y));
         return GEOSPreparedCovers_r(context_, prepared_.get(), geometry.get()) == 1;
+    }
+
+    std::vector<FeatureInfo> clip_features(std::vector<FeatureInfo>& features) const {
+        std::vector<FeatureInfo> result;
+        result.reserve(features.size());
+        const auto destroy = [context = context_](GEOSWKBWriter* writer) {
+            GEOSWKBWriter_destroy_r(context, writer);
+        };
+        std::unique_ptr<GEOSWKBWriter, decltype(destroy)> writer(GEOSWKBWriter_create_r(context_), destroy);
+        if (!writer) {
+            throw std::runtime_error("Cannot allocate chart feature geometry writer");
+        }
+        GEOSWKBWriter_setByteOrder_r(context_, writer.get(), GEOS_WKB_NDR);
+        GEOSWKBWriter_setOutputDimension_r(context_, writer.get(), 3);
+        for (auto& feature : features) {
+            Geometry shape(GEOSGeomFromWKB_buf_r(context_, feature.geometry.data(), feature.geometry.size()),
+                           GeometryDeleter{context_});
+            if (!shape) {
+                continue;
+            }
+            if (GEOSPreparedCovers_r(context_, prepared_.get(), shape.get()) == 1) {
+                result.push_back(std::move(feature));
+                continue;
+            }
+            if (GEOSPreparedIntersects_r(context_, prepared_.get(), shape.get()) == 1) {
+                Geometry clipped(GEOSIntersection_r(context_, mask_, shape.get()), GeometryDeleter{context_});
+                if (!clipped || GEOSisEmpty_r(context_, clipped.get()) != 0) {
+                    continue;
+                }
+                std::size_t size{};
+                const auto release = [context = context_](unsigned char* bytes) { GEOSFree_r(context, bytes); };
+                std::unique_ptr<unsigned char, decltype(release)> bytes(
+                    GEOSWKBWriter_write_r(context_, writer.get(), clipped.get(), &size), release);
+                if (bytes) {
+                    feature.bounds = bounds_of(context_, clipped.get());
+                    feature.geometry.assign(bytes.get(), bytes.get() + size);
+                    result.push_back(std::move(feature));
+                }
+            }
+        }
+        return result;
     }
 
     template <std::size_t Size>
@@ -263,7 +305,8 @@ void append(std::vector<T>& target, std::vector<T>& source) {
 
 } // namespace
 
-EncScene read_chart1(std::span<const std::filesystem::path> cells, const Chart1Patterns* patterns) {
+EncScene read_chart1(std::span<const std::filesystem::path> cells, const Chart1Patterns* patterns,
+                     const PortrayalSettings& settings) {
     if (cells.empty()) {
         throw std::invalid_argument("Chart 1 has no cells to compose");
     }
@@ -275,7 +318,7 @@ EncScene read_chart1(std::span<const std::filesystem::path> cells, const Chart1P
     scenes.reserve(cells.size());
     coverage.reserve(cells.size());
     for (const auto& cell : cells) {
-        auto& scene = scenes.emplace_back(read_enc(cell, &layout, patterns));
+        auto& scene = scenes.emplace_back(read_enc(cell, &layout, patterns, settings));
         coverage.push_back(cell_coverage(context, layout));
         if (scenes.size() > 1) {
             // At the overview scale these dense detail labels would overlap at
@@ -306,6 +349,7 @@ EncScene read_chart1(std::span<const std::filesystem::path> cells, const Chart1P
         append(chart.lines, scene.lines);
         append(chart.points, scene.points);
         append(chart.soundings, scene.soundings);
+        append(chart.features, scene.features);
     }
     return chart;
 }

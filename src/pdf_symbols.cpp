@@ -5,6 +5,7 @@
 #include "portrayal_bundle.hpp"
 
 #include <librsvg/rsvg.h>
+#include <glib.h>
 
 #include <algorithm>
 #include <bit>
@@ -47,10 +48,10 @@ double label_baseline() {
 }
 
 void draw_text(cairo_t* context, std::string_view name, double baseline, const PaletteColors& colors) {
-    int code{};
+    unsigned code{};
     const auto end = name.data() + name.size();
     const auto parsed = std::from_chars(name.data() + 3, end, code);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || code < '!' || code > '~') {
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !chart1_glyph_supported(code)) {
         throw std::runtime_error("Invalid Chart 1 PDF glyph " + std::string(name));
     }
     set_chart_font(context, portrayal_pixels_per_mm);
@@ -58,7 +59,8 @@ void draw_text(cairo_t* context, std::string_view name, double baseline, const P
     cairo_set_source_rgb(context, (color & 0xffU) / 255.0, ((color >> 8U) & 0xffU) / 255.0,
                          ((color >> 16U) & 0xffU) / 255.0);
     cairo_move_to(context, 0, baseline);
-    const char text[]{static_cast<char>(code), '\0'};
+    char text[7]{};
+    g_unichar_to_utf8(code, text);
     cairo_show_text(context, text);
 }
 

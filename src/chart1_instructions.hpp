@@ -10,7 +10,11 @@ namespace chart {
 
 inline constexpr float chart1_reference_text_mm = 3.51F;
 inline constexpr char chart1_font_family[] = "DejaVu Sans Mono";
-inline constexpr std::size_t chart1_glyph_count = 2U * ('~' - '!' + 1U);
+inline constexpr std::size_t chart1_glyph_count = 2U * ('~' - '!' + 1U + (0xffU - 0xa1U + 1U) + 1U);
+
+constexpr bool chart1_glyph_supported(char32_t code) {
+    return (code >= U'!' && code <= U'~') || (code >= 0xa1U && code <= 0xffU) || code == U'∞';
+}
 
 struct Chart1PointInstruction {
     std::string symbol;
@@ -27,7 +31,7 @@ struct Chart1PointInstruction {
 std::vector<Chart1PointInstruction> parse_chart1_point_instructions(std::string_view instructions);
 
 struct Chart1Glyph {
-    char code;
+    char32_t code;
     int width;
     int height;
     bool magenta;

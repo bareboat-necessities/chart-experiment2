@@ -1,6 +1,10 @@
 #include "enc.hpp"
+#include "chart1_instructions.hpp"
 #include "chart1_patterns.hpp"
+#include "feature_info.hpp"
 #include "portrayal.hpp"
+#include "safety_edges.hpp"
+#include "portrayal_bundle.hpp"
 
 #include <gdal_priv.h>
 #include <geos_c.h>
@@ -38,7 +42,6 @@ constexpr Color intertidal = rgba(88, 175, 156);
 constexpr Color regulation = rgba(192, 69, 209);
 constexpr Color general = rgba(0, 0, 0);
 
-constexpr double safety_contour = 30;
 constexpr double degree = std::numbers::pi / 180;
 constexpr double earth_radius = 6'378'137;
 constexpr std::size_t chart1_repeat_limit = 100'000;
@@ -116,6 +119,27 @@ bool finite(XY point) {
     return std::isfinite(point.x) && std::isfinite(point.y);
 }
 
+class ProjectFeature : public OGRDefaultGeometryVisitor {
+public:
+    explicit ProjectFeature(const Projection& projection) : projection_(projection) {}
+    using OGRDefaultGeometryVisitor::visit;
+
+    void visit(OGRPoint* point) override {
+        const auto coordinate = projection_(point->getX(), point->getY());
+        if (finite(coordinate)) {
+            point->setX(coordinate.x);
+            point->setY(coordinate.y);
+        } else {
+            valid = false;
+        }
+    }
+
+    bool valid{true};
+
+private:
+    const Projection& projection_;
+};
+
 ChartVertex vertex(XY point, Color color) {
     return {static_cast<float>(point.x), static_cast<float>(point.y), color};
 }
@@ -126,13 +150,18 @@ std::optional<double> number(const OGRFeature& feature, const char* field) {
         return std::nullopt;
     }
     const double value = feature.GetFieldAsDouble(index);
-    if (!std::isfinite(value)) {
+    if (!std::isfinite(value) || value == s57_empty_number) {
         return std::nullopt;
     }
     return value;
 }
 
-Color depth_color(const OGRFeature& feature) {
+bool empty_number(const OGRFeature& feature, int index) {
+    const auto type = feature.GetFieldDefnRef(index)->GetType();
+    return (type == OFTInteger || type == OFTReal) && feature.GetFieldAsDouble(index) == s57_empty_number;
+}
+
+Color depth_color(const OGRFeature& feature, double safety_contour) {
     const auto minimum = number(feature, "DRVAL1");
     const auto maximum = number(feature, "DRVAL2");
     if (!minimum && !maximum) {
@@ -179,6 +208,7 @@ struct Style {
     std::string_view pattern_fill{};
     bool dashed{};
     std::vector<Chart1Stroke> catalogue_strokes{};
+    std::vector<std::string_view> catalogue_fills{};
     std::vector<PositionedSymbol> catalogue_symbols{};
     std::vector<PositionedText> catalogue_text{};
 };
@@ -274,26 +304,19 @@ Style chart_one_style(const OGRFeature& feature, const Chart1Patterns* patterns)
     return style;
 }
 
-Style style_for(std::string_view acronym, const OGRFeature& feature, const Chart1Patterns* patterns) {
+Style style_for(std::string_view acronym, const OGRFeature& feature, const Chart1Patterns* patterns,
+                double safety_contour) {
     if (acronym == "NEWOBJ") {
         return chart_one_style(feature, patterns);
     }
     if (acronym == "DEPARE") {
-        return {depth_color(feature), 0, Pass::water};
+        return {depth_color(feature, safety_contour), 0, Pass::water};
     }
     if (acronym == "DRGARE") {
-        return {depth_color(feature), contour, Pass::structures};
+        return {depth_color(feature, safety_contour), contour, Pass::structures};
     }
     if (acronym == "DEPCNT") {
         return {0, contour, Pass::water};
-    }
-    if (acronym == "M_QUAL") {
-        // S-101 QualityOfBathymetricData.lua, displayed in the Chart 1 H/I swatches.
-        constexpr std::array<std::string_view, 7> fills{
-            "NODATA03", "DQUALA11", "DQUALA21", "DQUALB01", "DQUALC01", "DQUALD01", "DQUALU01"};
-        const auto category = number(feature, "CATZOC").value_or(0);
-        const auto index = category >= 1 && category <= 6 ? static_cast<std::size_t>(category) : 0;
-        return {.edge = coastline, .width_mm = 0.64, .pattern_fill = fills[index], .dashed = true};
     }
     if (acronym == "M_NSYS") {
         // Optional Chart 1 metadata overlay. Ordinary S-101 portrayal does not
@@ -325,9 +348,12 @@ Style style_for(std::string_view acronym, const OGRFeature& feature, const Chart
         {"DYKCON", {0, coastline, Pass::structures}},
         {"DAMCON", {land_fill, coastline, Pass::structures}},
         {"CAUSWY", {land_fill, coastline, Pass::structures}},
+        {"CONVYR", {.pass = Pass::structures}},
         {"ROADWY", {0, land_feature, Pass::structures}},
         {"RAILWY", {0, land_feature, Pass::structures}},
         {"RUNWAY", {0, land_feature, Pass::structures}},
+        {"SLOTOP", {.pass = Pass::structures}},
+        {"TUNNEL", {.pass = Pass::structures}},
         {"CBLOHD", {0, coastline, Pass::structures}},
         {"PIPOHD", {0, coastline, Pass::structures}},
         {"CBLSUB", {0, regulation, Pass::boundaries}},
@@ -426,8 +452,8 @@ Chart1Stroke simple_stroke(std::string_view token) {
     return stroke;
 }
 
-Style expand_catalogue_commands(const Chart1Patterns& patterns,
-                                std::span<const std::string> commands, Pass pass) {
+Style expand_catalogue_commands(const Chart1Patterns& patterns, std::span<const std::string> commands,
+                                Pass pass, bool shallow_pattern, bool contour_label) {
     Style result{.pass = pass};
     Chart1Stroke pen;
     PositionedSymbol placement;
@@ -444,7 +470,10 @@ Style expand_catalogue_commands(const Chart1Patterns& patterns,
             if (verb == "ColorFill") {
                 result.fill = chart_one_color(take_token(argument, ','), &patterns);
             } else if (verb == "AreaFillReference") {
-                result.pattern_fill = take_token(argument, ',');
+                const auto fill = take_token(argument, ',');
+                if (fill != "DIAMOND1" || shallow_pattern) {
+                    result.catalogue_fills.push_back(fill);
+                }
             } else if (verb == "SimpleLineStyle") {
                 pen = simple_stroke(argument);
             } else if (verb == "LineInstruction") {
@@ -473,7 +502,9 @@ Style expand_catalogue_commands(const Chart1Patterns& patterns,
                 text.vertical = argument == "Center" ? 2 : (argument == "Top" ? 3 : 1);
             } else if (verb == "PointInstruction") {
                 placement.glyph = take_token(argument, ',');
-                result.catalogue_symbols.push_back(placement);
+                if (contour_label || !placement.glyph.starts_with("SAFCON")) {
+                    result.catalogue_symbols.push_back(placement);
+                }
             }
         }
     }
@@ -584,9 +615,11 @@ private:
 class GeometryReader {
 public:
     explicit GeometryReader(Projection projection, EncCellLayout* layout,
-                            const Chart1Patterns* patterns, double metres_per_mm)
+                            const Chart1Patterns* patterns, double metres_per_mm,
+                            const PortrayalSettings& settings, double safety_contour)
         : projection_(projection), surrounding_depths_(geos_.context), layout_(layout),
-          patterns_(patterns), metres_per_mm_(metres_per_mm) {}
+          patterns_(patterns), metres_per_mm_(metres_per_mm), settings_(settings),
+          safety_contour_(safety_contour) {}
 
     void read(std::string_view acronym, const OGRFeature& feature) {
         const auto* geometry = feature.GetGeometryRef();
@@ -609,17 +642,86 @@ public:
             }
             return;
         }
-        auto style = style_for(acronym, feature, patterns_);
+        auto style = style_for(acronym, feature, patterns_, safety_contour_);
         if (patterns_ && acronym != "NEWOBJ") {
             style.fill = patterns_->palette.from_day(style.fill);
             style.edge = patterns_->palette.from_day(style.edge);
         }
         std::vector<std::string> commands;
+        const bool safety_line = acronym == "DEPCNT" && number(feature, "VALDCO") == safety_contour_;
         if (patterns_ && patterns_->geometry_portrayal && primitive >= 2 && primitive <= 3 &&
-            acronym != "NEWOBJ" && acronym != "M_QUAL" && acronym != "M_NSYS" && !underwater_hazard(acronym)) {
-            resolve_catalogue_style(feature_point({0, 0}, acronym, feature), primitive, commands, style);
+            acronym != "NEWOBJ" && acronym != "M_NSYS" && !underwater_hazard(acronym)) {
+            resolve_catalogue_style(feature_point({0, 0}, acronym, feature), primitive, commands, style,
+                                    safety_line);
+        }
+        if (patterns_ && safety_line) {
+            // The S-101 depth-area rule emits DEPSC on the shared safety edge.
+            // For an explicitly encoded contour, the S-57 line supplies that edge.
+            if (style.catalogue_strokes.empty()) {
+                style.catalogue_strokes.push_back({.color = "DEPSC", .width = 0.64, .dashes = {}, .symbols = {}});
+            } else {
+                for (auto& stroke : style.catalogue_strokes) {
+                    stroke.color = "DEPSC";
+                    stroke.width = 0.64;
+                }
+            }
+            style.edge = 0;
         }
         read_geometry(*geometry, acronym, feature, style);
+    }
+
+    void add_safety_boundary(const OGRLineString& source, bool dashed) {
+        auto stroke = simple_stroke(dashed ? "dash,0.64,DEPSC" : "solid,0.64,DEPSC");
+        line_stroke(source, stroke);
+    }
+
+    void inspect(std::string_view source_cell, std::string_view acronym, const OGRFeature& feature) {
+        const auto* geometry = feature.GetGeometryRef();
+        if (!geometry || geometry->IsEmpty()) {
+            return;
+        }
+        std::unique_ptr<OGRGeometry> projected(geometry->clone());
+        if (!projected) {
+            return;
+        }
+        ProjectFeature visitor(projection_);
+        projected->accept(&visitor);
+        if (!visitor.valid) {
+            return;
+        }
+        OGREnvelope envelope;
+        projected->getEnvelope(&envelope);
+        FeatureInfo info;
+        info.bounds = {static_cast<float>(envelope.MinX), static_cast<float>(envelope.MinY),
+                       static_cast<float>(envelope.MaxX), static_cast<float>(envelope.MaxY)};
+        info.max_scale = static_cast<float>(std::max(0.0, number(feature, "SCAMIN").value_or(0)));
+        info.dimension = static_cast<std::uint8_t>(std::clamp(projected->getDimension(), 0, 2));
+        info.acronym = acronym;
+        info.source_cell = source_cell;
+        if (const auto name = feature.GetFieldIndex("OBJNAM"); name >= 0 && feature.IsFieldSetAndNotNull(name)) {
+            info.name = feature.GetFieldAsString(name);
+        }
+        constexpr std::size_t attribute_limit = 32 * 1024;
+        for (int i = 0; i < feature.GetFieldCount(); ++i) {
+            if (!feature.IsFieldSetAndNotNull(i) || empty_number(feature, i)) {
+                continue;
+            }
+            const std::string_view name = feature.GetFieldDefnRef(i)->GetNameRef();
+            if (name == "RCID" || name == "GRUP" || name == "OBJL" || name == "PRIM" ||
+                name == "RVER" || name == "AGEN" || name == "FIDN" || name == "FIDS" || name == "FFPT_RIND" ||
+                name == "NAME_RCNM" || name == "NAME_RCID" || name == "ORNT" || name == "USAG" || name == "MASK") {
+                continue;
+            }
+            const std::string_view value = feature.GetFieldAsString(i);
+            if (!value.empty() && value.size() + info.attributes.size() + 128 <= attribute_limit) {
+                info.attributes += feature_attribute(name, value);
+                info.attributes += '\n';
+            }
+        }
+        info.geometry.resize(projected->WkbSize());
+        if (projected->exportToWkb(wkbNDR, info.geometry.data()) == OGRERR_NONE) {
+            scene_.features.push_back(std::move(info));
+        }
     }
 
     void include_coverage(const OGRGeometry& geometry, int category) {
@@ -696,24 +798,26 @@ private:
     };
 
     void resolve_catalogue_style(const EncPoint& feature, int primitive, std::vector<std::string>& commands,
-                                 Style& style) {
+                                 Style& style, bool safety_line = false) {
         try {
             commands = patterns_->geometry_portrayal->commands(feature, primitive);
-            auto resolved = expand_catalogue_commands(*patterns_, commands, style.pass);
-            if (resolved.fill || !resolved.catalogue_strokes.empty() || !resolved.pattern_fill.empty() ||
+            auto resolved = expand_catalogue_commands(*patterns_, commands, style.pass,
+                settings_.shallow_pattern, settings_.show_contour_labels || safety_line);
+            if (resolved.fill || !resolved.catalogue_strokes.empty() || !resolved.catalogue_fills.empty() ||
                 !resolved.catalogue_symbols.empty() || !resolved.catalogue_text.empty()) {
                 ++catalogue_geometries_;
             } else if (style.fill || style.edge || style.surface_symbol) {
                 ++fallback_geometries_;
                 fallback_classes_.insert(feature.acronym);
             }
-            if (resolved.fill || !resolved.catalogue_strokes.empty() || !resolved.pattern_fill.empty()) {
+            if (resolved.fill || !resolved.catalogue_strokes.empty() || !resolved.catalogue_fills.empty()) {
                 style.fill = resolved.fill ? resolved.fill : style.fill;
                 style.edge = 0;
                 style.complex_line = {};
                 style.dashed = false;
-                style.pattern_fill = resolved.pattern_fill;
+                style.pattern_fill = {};
                 style.catalogue_strokes = std::move(resolved.catalogue_strokes);
+                style.catalogue_fills = std::move(resolved.catalogue_fills);
             }
             if (!resolved.catalogue_symbols.empty()) {
                 style.surface_symbol = false;
@@ -731,7 +835,7 @@ private:
         for (const auto& hazard : deferred_hazards_) {
             const auto& source = *hazard.feature;
             const auto acronym = scene_.points[hazard.first_point].acronym;
-            auto style = style_for(acronym, source, patterns_);
+            auto style = style_for(acronym, source, patterns_, safety_contour_);
             style.edge = patterns_->palette.from_day(style.edge);
             // Apply the catalogue with the data-derived surrounding-depth attribute.
             // Keeping an old representative point remains the fallback if the rule
@@ -864,19 +968,27 @@ private:
     EncPoint feature_point(XY position, std::string_view acronym, const OGRFeature& feature) const {
         EncPoint point{static_cast<float>(position.x), static_cast<float>(position.y),
                        std::string(acronym), {}};
+        point.safety_contour = safety_contour_;
         for (int i = 0; i < feature.GetFieldCount(); ++i) {
-            if (!feature.IsFieldSetAndNotNull(i)) {
+            std::string_view name = feature.GetFieldDefnRef(i)->GetNameRef();
+            const bool explicitly_empty = feature.IsFieldNull(i) ||
+                (feature.IsFieldSetAndNotNull(i) && empty_number(feature, i));
+            if (!feature.IsFieldSetAndNotNull(i) || explicitly_empty) {
+                // An explicitly unknown opening clearance is distinct from an unbounded span.
+                if (acronym == "BRIDGE" && name == "VERCOP" && explicitly_empty) {
+                    point.attributes.emplace_back(name, std::string{});
+                }
                 continue;
             }
-            std::string_view name = feature.GetFieldDefnRef(i)->GetNameRef();
             if (name == "RCID" || name == "GRUP" || name == "OBJL" ||
                 name == "RVER" || name == "AGEN" || name == "FIDN" || name == "FIDS" ||
-                name == "FFPT_RIND" || (!patterns_ && (name == "PRIM" || name == "LNAM" || name == "LNAM_REFS"))) {
+                name == "FFPT_RIND" || name == "NAME_RCNM" || name == "NAME_RCID" ||
+                name == "ORNT" || name == "USAG" || name == "MASK") {
                 continue;
             }
             point.attributes.emplace_back(name, feature.GetFieldAsString(i));
         }
-        if (patterns_) {
+        if (settings_.chart_one) {
             point.attributes.emplace_back("PORTRAYAL_METRES_PER_MM", std::to_string(metres_per_mm_));
         }
         return point;
@@ -906,25 +1018,32 @@ private:
             add_chart_instruction({center.x + offset_x, center.y + offset_y}, feature,
                 "SY(" + std::string(mark.glyph) + ',' + std::to_string(angle) + ')');
         }
+        std::string text_block;
         for (const auto& text : style.catalogue_text) {
             std::string escaped;
             escaped.reserve(text.label.size());
             for (const auto ch : text.label) {
                 if (ch == '\'') {
                     escaped += "''";
-                } else if (ch >= ' ' && ch <= '~') {
+                } else if (static_cast<unsigned char>(ch) >= ' ' && ch != '\x7f') {
                     escaped += ch;
                 }
             }
             if (!escaped.empty()) {
                 const auto font_size = (text.font_size < 10 ? "0" : "") + std::to_string(text.font_size);
-                const auto position = XY{center.x + text.offset_x * metres_per_mm_,
-                                         center.y + text.offset_y * metres_per_mm_};
-                add_chart_instruction(position, feature,
-                    "TX('" + escaped + "'," + std::to_string(text.horizontal) + ',' +
-                    std::to_string(text.vertical) + ",2,'151" + font_size + "',0,0," +
-                    (text.magenta ? "CHMGD" : "CHBLK") + ",23)");
+                const auto body_mm = text.font_size * (chart1_reference_text_mm / 10.0F);
+                if (!text_block.empty()) {
+                    text_block += ';';
+                }
+                text_block += "TX('" + escaped + "'," + std::to_string(text.horizontal) + ',' +
+                    std::to_string(text.vertical) + ",2,'151" + font_size + "'," +
+                    std::to_string(text.offset_x / body_mm) + ',' +
+                    std::to_string(text.offset_y / body_mm) + ',' +
+                    (text.magenta ? "CHMGD" : "CHBLK") + ",23)";
             }
+        }
+        if (!text_block.empty()) {
+            add_chart_instruction(center, feature, std::move(text_block));
         }
     }
 
@@ -977,13 +1096,14 @@ private:
     }
 
     void motif(XY location, const std::string& glyph, double rotation = 0,
-               std::optional<ChartBounds> clip = std::nullopt) {
+               std::optional<ChartBounds> clip = std::nullopt, SymbolClipTriangle triangle = {}) {
         scene_.points.push_back({static_cast<float>(location.x), static_cast<float>(location.y),
                                  "NEWOBJ", {},
                                  EncMotif{.glyph = glyph,
                                           .metres_per_mm = static_cast<float>(metres_per_mm_),
                                           .rotation_degrees = static_cast<float>(rotation),
-                                          .clip = clip}});
+                                          .clip = clip,
+                                          .clip_triangle = triangle}});
         if (!clip) {
             geometry_bounds_.include(location);
         }
@@ -1097,7 +1217,7 @@ private:
         }
 
         if (!style.fill && !style.surface_symbol && style.pattern_fill.empty() &&
-            style.catalogue_symbols.empty() && style.catalogue_text.empty()) {
+            style.catalogue_fills.empty() && style.catalogue_symbols.empty() && style.catalogue_text.empty()) {
             return;
         }
         OGRPolygon projected;
@@ -1163,10 +1283,17 @@ private:
             return;
         }
 
-        if (patterns_ && !style.pattern_fill.empty()) {
-            const auto pattern = patterns_->fills.find(std::string(style.pattern_fill));
-            if (pattern != patterns_->fills.end()) {
-                patterned_fill(polygon, pattern->second);
+        if (patterns_) {
+            const auto paint_pattern = [&](std::string_view name) {
+                if (const auto pattern = patterns_->fills.find(std::string(name)); pattern != patterns_->fills.end()) {
+                    patterned_fill(polygon, pattern->second);
+                }
+            };
+            if (!style.pattern_fill.empty()) {
+                paint_pattern(style.pattern_fill);
+            }
+            for (const auto pattern : style.catalogue_fills) {
+                paint_pattern(pattern);
             }
         }
 
@@ -1207,23 +1334,28 @@ private:
     }
 
     void patterned_fill(const OGRPolygon& polygon, const Chart1Fill& pattern) {
+        if (!patterns_->symbol_atlas) {
+            return;
+        }
+        const auto& symbols = patterns_->symbol_atlas->symbols;
+        const auto sprite = symbols.find(pattern.glyph);
+        if (sprite == symbols.end()) {
+            return;
+        }
         OGREnvelope envelope;
         polygon.getEnvelope(&envelope);
         const auto* ring = polygon.getExteriorRing();
-        constexpr double corner_tolerance = 1.0;
         if (!ring) {
             return;
         }
         bool rectangle = ring->getNumPoints() == 5 && polygon.getNumInteriorRings() == 0;
         for (int index = 0; rectangle && index < 4; ++index) {
-            const auto corner_x = ring->getX(index);
-            const auto corner_y = ring->getY(index);
-            if (std::min(std::abs(corner_x - envelope.MinX), std::abs(corner_x - envelope.MaxX)) >
-                    corner_tolerance ||
-                std::min(std::abs(corner_y - envelope.MinY), std::abs(corner_y - envelope.MaxY)) >
-                    corner_tolerance) {
-                rectangle = false;
-            }
+            // All four edges must follow the axes and use the full envelope.
+            const auto x = ring->getX(index);
+            const auto y = ring->getY(index);
+            rectangle = (x == envelope.MinX || x == envelope.MaxX) &&
+                        (y == envelope.MinY || y == envelope.MaxY) &&
+                        ((x == ring->getX(index + 1)) != (y == ring->getY(index + 1)));
         }
         const ChartBounds clip{static_cast<float>(envelope.MinX), static_cast<float>(envelope.MinY),
                                static_cast<float>(envelope.MaxX), static_cast<float>(envelope.MaxY)};
@@ -1233,19 +1365,57 @@ private:
         const auto step_y = pattern.repeat_y * metres_per_mm_;
         const auto stagger_x = pattern.stagger_x * metres_per_mm_;
         const auto ctx = geos_.context;
-        const GeosGeometry shape(rectangle ? nullptr : polygon.exportToGEOS(ctx), GeosDeleter{ctx});
+        GeosGeometry shape(rectangle ? nullptr : polygon.exportToGEOS(ctx), GeosDeleter{ctx});
+        if (shape && GEOSisValid_r(ctx, shape.get()) != 1) {
+            shape.reset(GEOSMakeValid_r(ctx, shape.get()));
+        }
+        const auto release = [ctx](const GEOSPreparedGeometry* prepared) {
+            GEOSPreparedGeom_destroy_r(ctx, prepared);
+        };
+        const std::unique_ptr<const GEOSPreparedGeometry, decltype(release)> prepared(
+            shape ? GEOSPrepare_r(ctx, shape.get()) : nullptr, release);
+        const auto scale = static_cast<float>(metres_per_mm_) / portrayal_pixels_per_mm;
+        const auto& glyph = sprite->second;
+        const double width = glyph.width * scale;
+        const double height = glyph.height * scale;
         const auto emit_tile = [&](XY center) {
-            if (!rectangle) {
-                // Atlas instances support axis-aligned clipping. Keep only interior tiles
-                // for general polygons until their boundary can clip a textured mesh.
-                const auto bounds = GEOSGeom_createRectangle_r(ctx, center.x - step_x, center.y - step_y,
-                                                                center.x + step_x, center.y + step_y);
-                const GeosGeometry tile(bounds, GeosDeleter{ctx});
-                if (!shape || !tile || GEOSCovers_r(ctx, shape.get(), tile.get()) != 1) {
-                    return;
-                }
+            if (rectangle) {
+                motif(center, pattern.glyph, 0, clip);
+                return;
             }
-            motif(center, pattern.glyph, 0, clip);
+            const double left = static_cast<float>(center.x) - static_cast<double>(glyph.anchor_x) * scale;
+            const double top = static_cast<float>(center.y) + static_cast<double>(glyph.anchor_y) * scale;
+            const GeosGeometry tile(GEOSGeom_createRectangle_r(ctx, left, top - height, left + width, top),
+                                    GeosDeleter{ctx});
+            if (!prepared || !tile) {
+                return;
+            }
+            if (GEOSPreparedCovers_r(ctx, prepared.get(), tile.get()) == 1) {
+                motif(center, pattern.glyph, 0, clip);
+                return;
+            }
+            if (GEOSPreparedIntersects_r(ctx, prepared.get(), tile.get()) != 1) {
+                return;
+            }
+            const GeosGeometry clipped(GEOSIntersection_r(ctx, shape.get(), tile.get()), GeosDeleter{ctx});
+            const GeosGeometry mesh(clipped ? GEOSConstrainedDelaunayTriangulation_r(ctx, clipped.get()) : nullptr,
+                                    GeosDeleter{ctx});
+            if (mesh) {
+                const auto quantize = [](double fraction) {
+                    return static_cast<std::uint16_t>(std::lround(std::clamp(fraction, 0.0, 1.0) *
+                                                                 symbol_clip_extent));
+                };
+                for_each_triangle(mesh.get(), [&](const std::array<XY, 3>& vertices) {
+                    SymbolClipTriangle triangle{};
+                    for (std::size_t i = 0; i < vertices.size(); ++i) {
+                        triangle[2 * i] = quantize((vertices[i].x - left) / width);
+                        triangle[2 * i + 1] = quantize((top - vertices[i].y) / height);
+                    }
+                    if (triangle != SymbolClipTriangle{}) {
+                        motif(center, pattern.glyph, 0, clip, triangle);
+                    }
+                });
+            }
         };
         if (stagger_x != 0) {
             // Center a tile on each narrow sample to display its complete glyph,
@@ -1289,8 +1459,7 @@ private:
         }
     }
 
-    void append_triangles(const GEOSGeometry* triangulation, Color color,
-                          std::vector<ChartVertex>& output) {
+    void for_each_triangle(const GEOSGeometry* triangulation, const auto& emit) {
         const auto ctx = geos_.context;
         const auto type = GEOSGeomTypeId_r(ctx, triangulation);
         if (type == GEOS_POLYGON) {
@@ -1307,15 +1476,22 @@ private:
                     return;
                 }
             }
+            emit(positions);
+        } else if (type == GEOS_GEOMETRYCOLLECTION || type == GEOS_MULTIPOLYGON) {
+            for (int i = 0, count = GEOSGetNumGeometries_r(ctx, triangulation); i < count; ++i) {
+                for_each_triangle(GEOSGetGeometryN_r(ctx, triangulation, i), emit);
+            }
+        }
+    }
+
+    void append_triangles(const GEOSGeometry* triangulation, Color color,
+                          std::vector<ChartVertex>& output) {
+        for_each_triangle(triangulation, [&](const std::array<XY, 3>& positions) {
             for (const auto position : positions) {
                 output.push_back(vertex(position, color));
                 geometry_bounds_.include(position);
             }
-        } else if (type == GEOS_GEOMETRYCOLLECTION || type == GEOS_MULTIPOLYGON) {
-            for (int i = 0, count = GEOSGetNumGeometries_r(ctx, triangulation); i < count; ++i) {
-                append_triangles(GEOSGetGeometryN_r(ctx, triangulation, i), color, output);
-            }
-        }
+        });
     }
 
     Projection projection_;
@@ -1330,6 +1506,8 @@ private:
     EncCellLayout* layout_;
     const Chart1Patterns* patterns_;
     double metres_per_mm_;
+    const PortrayalSettings& settings_;
+    double safety_contour_;
     std::unordered_set<std::string> unsupported_geometry_rules_;
     std::unordered_set<std::string> fallback_classes_;
     std::vector<DeferredHazard> deferred_hazards_;
@@ -1364,7 +1542,8 @@ std::optional<XY> reference_position(OGRLayer& layer, bool coverage) {
 }
 
 bool drawable_layer(std::string_view name) {
-    return name != "DSID" && !name.starts_with("M_") && !name.starts_with("$");
+    return name != "DSID" && name != "IsolatedNode" && name != "ConnectedNode" &&
+        name != "Edge" && name != "Face" && !name.starts_with("M_") && !name.starts_with("$");
 }
 
 XY find_reference(GDALDataset& dataset) {
@@ -1384,13 +1563,36 @@ XY find_reference(GDALDataset& dataset) {
     throw std::runtime_error("The S-57 cell contains no geographic geometry");
 }
 
+double effective_safety_contour(GDALDataset& dataset, double requested) {
+    auto* contours = dataset.GetLayerByName("DEPCNT");
+    if (!contours) {
+        return requested;
+    }
+    double best = std::numeric_limits<double>::infinity();
+    contours->ResetReading();
+    for (Feature feature(contours->GetNextFeature(), OGRFeature::DestroyFeature); feature;
+         feature.reset(contours->GetNextFeature())) {
+        const auto value = number(*feature, "VALDCO");
+        if (value && *value >= requested && *value < best) {
+            best = *value;
+            if (best == requested) {
+                break;
+            }
+        }
+    }
+    contours->ResetReading();
+    return std::isfinite(best) ? best : requested;
+}
+
 } // namespace
 
 EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout,
-                  const Chart1Patterns* patterns) {
+                  const Chart1Patterns* patterns, const PortrayalSettings& settings) {
+    const auto cell_id = base_cell.stem().string();
     GDALAllRegister();
     const char* const drivers[] = {"S57", nullptr};
-    const char* const options[] = {"UPDATES=APPLY", "RECODE_BY_DSSI=ON", nullptr};
+    const char* const options[] = {"UPDATES=APPLY", "RECODE_BY_DSSI=ON", "RETURN_LINKAGES=ON",
+                                  "RETURN_PRIMITIVES=ON", "PRESERVE_EMPTY_NUMBERS=ON", nullptr};
     std::unique_ptr<GDALDataset, decltype(&GDALClose)> dataset(
         static_cast<GDALDataset*>(GDALOpenEx(base_cell.c_str(), GDAL_OF_VECTOR | GDAL_OF_VERBOSE_ERROR,
                                              drivers, options, nullptr)),
@@ -1427,20 +1629,26 @@ EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout,
     if (layout) {
         layout->metres_per_mm = metres_per_mm;
     }
-    GeometryReader reader(Projection(origin.longitude, origin.latitude), layout, patterns, metres_per_mm);
-    const bool quality_examples = patterns && base_cell.stem() == "AA5C1HIO";
+    const auto safety_contour = effective_safety_contour(*dataset, settings.safety_contour);
+    if (safety_contour != settings.safety_contour) {
+        std::clog << cell_id << " uses the next deeper safety contour " << safety_contour
+                  << " m (requested " << settings.safety_contour << " m)\n";
+    }
+    if (patterns && patterns->geometry_portrayal) {
+        patterns->geometry_portrayal->set_safety_contour(safety_contour);
+    }
+    GeometryReader reader(Projection(origin.longitude, origin.latitude), layout, patterns, metres_per_mm,
+                          settings, safety_contour);
+    const bool quality_examples = settings.chart_one && cell_id == "AA5C1HIO";
+    const bool data_quality = settings.data_quality.value_or(quality_examples);
     for (int i = 0; i < dataset->GetLayerCount(); ++i) {
         auto* layer = dataset->GetLayer(i);
         if (!layer) {
             continue;
         }
         const std::string_view acronym = layer->GetName();
-        if (acronym == "SWPARE" && !patterns) {
-            continue;
-        }
-        const bool chart1_metadata = (quality_examples && acronym == "M_QUAL") ||
-                                     (patterns && acronym == "M_NSYS" && layer->GetFeatureCount() > 1);
-        if (acronym != "M_COVR" && !drawable_layer(acronym) && !chart1_metadata) {
+        const bool chart1_metadata = settings.chart_one && acronym == "M_NSYS" && layer->GetFeatureCount() > 1;
+        if (acronym != "M_COVR" && acronym != "M_QUAL" && !drawable_layer(acronym) && !chart1_metadata) {
             continue;
         }
         layer->ResetReading();
@@ -1449,16 +1657,25 @@ EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout,
             if (acronym == "M_COVR") {
                 const auto* geometry = feature->GetGeometryRef();
                 if (geometry) {
-                    const int category = feature->GetFieldIndex("CATCOV");
-                    reader.include_coverage(*geometry, category >= 0 && feature->IsFieldSetAndNotNull(category)
-                        ? feature->GetFieldAsInteger(category) : 1);
+                    const auto category = number(*feature, "CATCOV").value_or(1);
+                    reader.include_coverage(*geometry, static_cast<int>(category));
                 }
             } else {
-                reader.read(acronym, *feature);
+                reader.inspect(cell_id, acronym, *feature);
+                if (acronym != "M_QUAL" || data_quality) {
+                    reader.read(acronym, *feature);
+                }
             }
         }
     }
-    return std::move(reader).finish();
+    if (patterns) {
+        for_each_safety_boundary(*dataset, safety_contour, [&](const OGRLineString& edge, bool dashed) {
+            reader.add_safety_boundary(edge, dashed);
+        });
+    }
+    auto scene = std::move(reader).finish();
+    scene.compilation_scale = static_cast<float>(metres_per_mm * 1000.0);
+    return scene;
 }
 
 } // namespace chart

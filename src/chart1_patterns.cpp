@@ -85,7 +85,7 @@ Chart1Stroke read_stroke(const xmlNode* element) {
 
 } // namespace
 
-Chart1Patterns read_chart1_patterns(const std::filesystem::path& catalogue) {
+Chart1Patterns read_chart1_patterns(const std::filesystem::path& catalogue, const PortrayalSettings& settings) {
     Chart1Patterns result;
     const auto entries = load_catalogue_chart1_patterns(catalogue);
     for (const auto& [asset, xml] : entries) {
@@ -125,7 +125,7 @@ Chart1Patterns read_chart1_patterns(const std::filesystem::path& catalogue) {
             throw std::runtime_error("Unexpected IHO Chart 1 portrayal definition " + name);
         }
     }
-    result.geometry_portrayal = std::make_shared<S101GeometryPortrayal>(catalogue);
+    result.geometry_portrayal = std::make_shared<S101GeometryPortrayal>(catalogue, settings);
     return result;
 }
 

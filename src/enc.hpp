@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scene.hpp"
+#include "portrayal_settings.hpp"
 
 #include <filesystem>
 #include <optional>
@@ -8,6 +9,9 @@
 namespace chart {
 
 struct Chart1Patterns;
+
+// GDAL S-57 preserves an explicitly empty numeric attribute with this sentinel.
+inline constexpr int s57_empty_number = 2'147'483'641;
 
 struct EncOrigin {
     double longitude;
@@ -25,7 +29,7 @@ struct EncCellLayout {
 };
 
 // Read a single S-57 base cell and its numbered updates in the same directory.
-EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout = nullptr,
-                  const Chart1Patterns* patterns = nullptr);
+EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout,
+                  const Chart1Patterns* patterns, const PortrayalSettings& settings);
 
 } // namespace chart

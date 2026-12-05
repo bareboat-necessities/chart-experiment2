@@ -1,6 +1,7 @@
 #pragma once
 
 #include "palette.hpp"
+#include "portrayal_settings.hpp"
 
 #include <filesystem>
 #include <memory>
@@ -11,6 +12,7 @@
 namespace chart {
 
 class S101GeometryPortrayal;
+struct PortrayalAtlas;
 
 struct Chart1Dash {
     double start;
@@ -40,11 +42,12 @@ struct Chart1Fill {
 
 struct Chart1Patterns {
     PaletteColors palette;
+    const PortrayalAtlas* symbol_atlas{};
     std::unordered_map<std::string, std::vector<Chart1Stroke>> lines;
     std::unordered_map<std::string, Chart1Fill> fills;
     std::shared_ptr<S101GeometryPortrayal> geometry_portrayal;
 };
 
-Chart1Patterns read_chart1_patterns(const std::filesystem::path& catalogue);
+Chart1Patterns read_chart1_patterns(const std::filesystem::path& catalogue, const PortrayalSettings& settings);
 
 } // namespace chart

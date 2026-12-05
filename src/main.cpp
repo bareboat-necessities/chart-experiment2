@@ -3,8 +3,10 @@
 #include "chart1_scene.hpp"
 #include "download.hpp"
 #include "enc.hpp"
+#include "feature_info.hpp"
 #include "pdf_export.hpp"
 #include "portrayal.hpp"
+#include "portrayal_settings.hpp"
 #include "vulkan_viewer.hpp"
 
 #include <algorithm>
@@ -15,9 +17,13 @@
 #include <cstdlib>
 #include <iostream>
 #include <iterator>
+#include <limits>
+#include <locale>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -38,16 +44,31 @@ std::string_view canonical_panel(std::string_view id) {
     return id;
 }
 
+struct PortrayalOverrides {
+    std::optional<double> safety_depth;
+    std::optional<double> safety_contour;
+    std::optional<double> shallow_contour;
+    std::optional<double> deep_contour;
+    std::optional<bool> two_shades;
+    std::optional<bool> shallow_pattern;
+    std::optional<bool> show_contour_labels;
+    std::optional<bool> simplified_symbols;
+    std::optional<bool> plain_boundaries;
+    std::optional<bool> data_quality;
+};
+
 struct Options {
     enum class Source { chart1, noaa, local, url };
     Source source = Source::chart1;
     std::string input;
     std::string panel;
+    std::string feature_info;
     fs::path cache;
     fs::path catalogue;
     fs::path chart1_archive;
     fs::path pdf;
     ChartPalette palette{ChartPalette::day};
+    PortrayalOverrides portrayal;
     double pdf_scale{};
     bool refresh{};
     bool offline{};
@@ -79,6 +100,25 @@ Options
   --palette NAME        S-101 day, dusk or night palette (default: day)
   --frames N            Close after N presented frames
   -h, --help            Show this help
+
+Portrayal
+  --safety-depth M       Sounding threshold in metres
+  --safety-contour M     Safety contour in metres
+  --shallow-contour M    Shallow contour in metres for four-shade display
+  --deep-contour M       Deep contour in metres for four-shade display
+  --depth-shades 2|4     Number of water depth shades
+  --shallow-pattern on|off
+                        Show the S-101 pattern in shoal areas
+  --contour-labels on|off
+                        Show depth contour labels
+  --symbols traditional|simplified
+                        Choose the point-symbol style
+  --boundaries symbolized|plain
+                        Choose the area boundary style
+  --data-quality on|off
+                        Show bathymetric data quality
+  --feature-info ACRONYM
+                        List chart features and attributes of this S-57 class
 )";
 
 fs::path default_cache_directory() {
@@ -89,6 +129,54 @@ fs::path default_cache_directory() {
         return fs::path(home) / ".cache" / "chart-experiment2";
     }
     throw std::runtime_error("set --cache-dir when HOME and XDG_CACHE_HOME are unavailable");
+}
+
+double depth_metres(std::string_view arg, std::string_view value) {
+    double metres{};
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), metres);
+    if (error != std::errc{} || end != value.data() + value.size() ||
+        !std::isfinite(metres) || metres < 0 || metres > 1.0e8) {
+        throw std::invalid_argument(std::string(arg) + " requires a depth between 0 and 100000000 metres");
+    }
+    return metres == 0 ? 0.0 : metres;
+}
+
+bool parse_switch(std::string_view arg, std::string_view value, std::string_view enabled, std::string_view disabled) {
+    if (value == enabled) return true;
+    if (value == disabled) return false;
+    throw std::invalid_argument(std::string(arg) + " requires " + std::string(enabled) + " or " + std::string(disabled));
+}
+
+PortrayalSettings portrayal_settings(const PortrayalOverrides& overrides, bool chart_one) {
+    PortrayalSettings settings;
+    settings.chart_one = chart_one;
+    settings.safety_depth = overrides.safety_depth.value_or(chart_one ? 8.0 : settings.safety_depth);
+    settings.safety_contour = overrides.safety_contour.value_or(chart_one ? 10.0 : settings.safety_contour);
+    settings.shallow_contour = overrides.shallow_contour.value_or(std::min(settings.shallow_contour, settings.safety_contour));
+    settings.deep_contour = overrides.deep_contour.value_or(std::max(settings.deep_contour, settings.safety_contour));
+    settings.two_shades = overrides.two_shades.value_or(!chart_one);
+    settings.shallow_pattern = overrides.shallow_pattern.value_or(false);
+    settings.show_contour_labels = overrides.show_contour_labels.value_or(chart_one);
+    settings.simplified_symbols = overrides.simplified_symbols.value_or(!chart_one);
+    settings.plain_boundaries = overrides.plain_boundaries.value_or(!chart_one);
+    settings.data_quality = overrides.data_quality;
+    if (!settings.two_shades &&
+        (settings.shallow_contour > settings.safety_contour || settings.safety_contour > settings.deep_contour)) {
+        throw std::invalid_argument("four depth shades require shallow contour <= safety contour <= deep contour");
+    }
+    return settings;
+}
+
+std::string portrayal_cache_suffix(const PortrayalSettings& settings) {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out.precision(std::numeric_limits<double>::max_digits10);
+    out << ':' << settings.safety_depth << ':' << settings.safety_contour
+        << ':' << settings.shallow_contour << ':' << settings.deep_contour
+        << ':' << settings.two_shades << settings.shallow_pattern << settings.show_contour_labels
+        << settings.simplified_symbols << settings.plain_boundaries << settings.chart_one
+        << ':' << (settings.data_quality ? (*settings.data_quality ? "on" : "off") : "default");
+    return std::move(out).str();
 }
 
 Options parse_options(int argc, char** argv) {
@@ -152,6 +240,28 @@ Options parse_options(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--palette requires day, dusk or night");
             }
+        } else if (arg == "--safety-depth") {
+            options.portrayal.safety_depth = depth_metres(arg, value());
+        } else if (arg == "--safety-contour") {
+            options.portrayal.safety_contour = depth_metres(arg, value());
+        } else if (arg == "--shallow-contour") {
+            options.portrayal.shallow_contour = depth_metres(arg, value());
+        } else if (arg == "--deep-contour") {
+            options.portrayal.deep_contour = depth_metres(arg, value());
+        } else if (arg == "--depth-shades") {
+            options.portrayal.two_shades = parse_switch(arg, value(), "2", "4");
+        } else if (arg == "--shallow-pattern") {
+            options.portrayal.shallow_pattern = parse_switch(arg, value(), "on", "off");
+        } else if (arg == "--contour-labels") {
+            options.portrayal.show_contour_labels = parse_switch(arg, value(), "on", "off");
+        } else if (arg == "--symbols") {
+            options.portrayal.simplified_symbols = parse_switch(arg, value(), "simplified", "traditional");
+        } else if (arg == "--boundaries") {
+            options.portrayal.plain_boundaries = parse_switch(arg, value(), "plain", "symbolized");
+        } else if (arg == "--data-quality") {
+            options.portrayal.data_quality = parse_switch(arg, value(), "on", "off");
+        } else if (arg == "--feature-info") {
+            options.feature_info = value();
         } else if (arg == "--frames") {
             const auto count = value();
             const auto [end, error] = std::from_chars(count.data(), count.data() + count.size(), options.frames);
@@ -177,6 +287,10 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.pdf_scale != 0 && options.pdf.empty()) {
         throw std::invalid_argument("--pdf-scale requires --pdf");
+    }
+    if (!options.feature_info.empty() &&
+        (!options.pdf.empty() || options.prepare_only || options.list_panels || options.frames != 0)) {
+        throw std::invalid_argument("--feature-info is mutually exclusive with --pdf, --prepare-only, --list-panels and --frames");
     }
     if (!options.help && options.cache.empty()) {
         options.cache = default_cache_directory();
@@ -251,43 +365,35 @@ int run(const Options& options) {
     if (options.list_panels) {
         return 0;
     }
+    const bool full_chart1 = cells.size() > 1;
+    const auto id = full_chart1 ? "S-57 Chart 1" : cells.front().stem().string();
+    const bool chart1 = full_chart1 || std::ranges::find(chart1_panels, canonical_panel(id)) != chart1_panels.end();
+    const auto settings = portrayal_settings(options.portrayal, chart1);
     auto atlas = load_portrayal_atlas(options.cache / "portrayal", options.catalogue, options.offline, options.palette);
     std::cout << "Portrayal atlas cache " << (atlas.cache_hit ? "hit" : "miss") << " ("
               << atlas.symbols.size() << " entries, " << atlas.image.width << 'x' << atlas.image.height << ")\n";
-    const std::string render_version = std::string(CHART_SCENE_VERSION) + ':' + atlas.digest;
+    const std::string render_version = std::string(CHART_SCENE_VERSION) + ':' + atlas.digest + portrayal_cache_suffix(settings);
     const auto key = scene_cache_key(cells, render_version);
     const auto cache_file = options.cache / "scenes" / (key + ".bin");
     auto cached = read_scene_cache(cache_file);
     RenderScene scene;
-    const bool full_chart1 = cells.size() > 1;
-    const auto id = full_chart1 ? "S-57 Chart 1" : cells.front().stem().string();
-    const bool chart1 = full_chart1 || std::ranges::find(chart1_panels, canonical_panel(id)) != chart1_panels.end();
     if (cached) {
         std::cout << "Scene cache hit " << id << '\n';
         scene = std::move(*cached);
     } else {
         std::cout << "Scene cache miss " << id << '\n';
-        std::optional<Chart1Patterns> patterns;
-        if (chart1) {
-            patterns = read_chart1_patterns(atlas.catalogue);
-            patterns->palette = atlas.colors;
-        }
-        const auto* chart1_patterns = patterns ? &*patterns : nullptr;
-        auto enc = full_chart1 ? read_chart1(cells, chart1_patterns) : read_enc(cells.front(), nullptr, chart1_patterns);
-        if (!chart1 && options.palette != ChartPalette::day) {
-            for (auto* vertices : {&enc.triangles, &enc.lines}) {
-                for (auto& vertex : *vertices) {
-                    vertex.color = atlas.colors.from_day(vertex.color);
-                }
-            }
-        }
-        const auto stats = portray(enc, atlas, scene.symbols, 10.0, chart1);
+        auto patterns = read_chart1_patterns(atlas.catalogue, settings);
+        patterns.palette = atlas.colors;
+        patterns.symbol_atlas = &atlas;
+        auto enc = full_chart1 ? read_chart1(cells, &patterns, settings) : read_enc(cells.front(), nullptr, &patterns, settings);
+        const auto stats = portray(enc, atlas, scene.symbols, settings, chart1);
         std::cout << "Mapped " << stats.mapped_points << " points and " << stats.sounding_labels << " soundings"
                   << " (" << stats.unsupported_points << " unsupported points, " << stats.rule_errors
                   << " rule errors, " << stats.missing_symbols << " missing symbols)\n";
         scene.bounds = enc.bounds;
         scene.triangles = std::move(enc.triangles);
         scene.lines = std::move(enc.lines);
+        scene.features = std::move(enc.features);
         if (scene.triangles.empty() && scene.lines.empty() && scene.symbols.empty()) {
             throw std::runtime_error("the selected ENC contains no supported display features");
         }
@@ -303,6 +409,10 @@ int run(const Options& options) {
               << (cells.size() == 1 ? " cell, " : " cells, ") << scene.triangles.size() / 3
               << " triangles, " << scene.lines.size() / 2 << " line segments, " << scene.symbols.size()
               << " symbol instances)\n" << std::flush;
+    if (!options.feature_info.empty()) {
+        write_feature_info(std::cout, scene.features, options.feature_info);
+        return 0;
+    }
     if (!options.pdf.empty()) {
         export_pdf(options.pdf, scene, atlas, id, options.pdf_scale);
         std::cout << "Wrote vector PDF " << options.pdf.string() << '\n';

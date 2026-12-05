@@ -35,7 +35,7 @@ cmake --build build
 ./build/chart-experiment2 --cell US5NYCBG --offline
 ```
 
-Drag with the left mouse button or use the arrow keys to pan. Zoom with the wheel or `+` and `-`, reset with `Home`, and close with `Esc`.
+Drag with the left mouse button or use the arrow keys to pan. Zoom with the wheel or `+` and `-`, reset with `Home`, and close with `Esc`. Right-click near an aid to inspect its encoded characteristics, including colocated lights, buoy and topmark records, and fog signals. Use `--feature-info FOGSIG` to list fog-signal records in a terminal, including series, intervals, and periods when encoded.
 
 Run `scripts/capture-chart1.sh build/chart-experiment2 output-directory` to capture the whole chart and three detail panels as PNGs. The capture script uses ImageMagick, xdotool and Xvfb with xauth.
 
@@ -69,6 +69,29 @@ Keep a local `.000` beside its numbered updates `.001`, `.002`, and so on. GDAL 
 
 The exporter fits the selected chart to one page and draws vector chart geometry, the original S-101 SVG symbols and the chart text. It uses the same selected palette and chart cache as the Vulkan viewer. Add `--offline` to export using previously downloaded sources and catalogue files. Export works without a desktop session.
 
+## Change portrayal settings
+
+The viewer and exporter accept the same settings. Depths are in metres. When the requested safety contour falls between encoded contours, the chart uses the next deeper encoded contour.
+
+| Option | Effect |
+| --- | --- |
+| `--safety-depth N` | Set the depth that distinguishes prominent soundings. |
+| `--safety-contour N` | Set the threshold for safety boundaries and depth shading. |
+| `--shallow-contour N` and `--deep-contour N` | Set the additional boundaries in four-shade mode. |
+| `--depth-shades 2\|4` and `--shallow-pattern on\|off` | Set the depth palette and shallow-water hatching. |
+| `--contour-labels on\|off` | Toggle ordinary depth-contour labels. Safety-contour labels remain visible. |
+| `--data-quality on\|off` | Show the S-101 bathymetric quality overlay. The Chart 1 H/I panel enables it by default. |
+| `--symbols traditional\|simplified` | Set the aids-to-navigation symbol style. |
+| `--boundaries symbolized\|plain` | Set the boundary style. |
+| `--palette day\|dusk\|night` | Set the S-101 catalogue palette. |
+
+Chart 1 defaults to traditional symbols, symbolized boundaries, four shades, an 8 m safety depth, and a 10 m safety contour. Geographic ENCs default to simplified symbols, plain boundaries, two shades, and a 30 m safety depth and safety contour.
+
+```sh
+./build/chart-experiment2 --cell US5BOSCD --symbols traditional --safety-depth 8 --safety-contour 10
+./build/chart-experiment2 --panel AA5C1HIO --depth-shades 4 --shallow-pattern on --pdf depths.pdf
+```
+
 ## Compare Chart 1 panels
 
 The [Beetlebug Chart 1 example](https://beetlebug.org/chartplotter/chart1/) frames individual detail cells at 1:14,000. Use the same scale for a PDF comparison. The full composite and the overview cell `AA4C1XMS` are available separately. The two viewers use different revisions of the S-52 Chart 1 source cells, so compare corresponding examples by feature and panel.
@@ -78,7 +101,7 @@ The [Beetlebug Chart 1 example](https://beetlebug.org/chartplotter/chart1/) fram
 ./build/chart-experiment2 --panel AA5C1WOO --palette dusk --pdf-scale 14000 --pdf colour-test-dusk.pdf
 ```
 
-`--palette day`, `--palette dusk` and `--palette night` select the matching palette from the S-101 catalogue for the viewer and PDF exporter.
+The IHO also hosts the [2022 Chart 1 correction proposal](https://iho.int/en/encwg7-2022-0), item ENCWG7-5.2. Pass its corrected ZIP to `--chart1-archive` to compare that set.
 
 ## Preprocessing and rendering
 
@@ -86,13 +109,15 @@ The [Beetlebug Chart 1 example](https://beetlebug.org/chartplotter/chart1/) fram
 2. Project the S-57 geometry into local coordinates, triangulate polygons with GEOS, and batch line segments. For the full chart, put the overview and all detail cells in the same projection and clip overview features where a detail cell takes precedence.
 3. Download the IHO’s signed [S-101 Edition 2.1.0 Portrayal Catalogue](https://registry.iho.int/productspec/view.do?idx=234). Check the archive’s pinned SHA-256 and rasterize all 725 official SVGs into one RGBA texture atlas with librsvg. The atlas preserves the symbol dimensions and placement origins. `--catalogue FILE` accepts a local copy of the same archive.
 4. Map supported S-57 feature classes and attributes using the IHO [S-65 Annex B conversion guidance](https://iho.int/uploads/user/pubs/standards/s-65/S-65%20Annex%20B_Ed%202.1.0_FINAL.pdf). Run the corresponding S-101 Lua portrayal rules during preprocessing and resolve their symbol, line, fill, and text instructions. Chart 1 demonstration objects also resolve their explicit drawing instructions against the S-101 catalogue.
-5. Compile complex lines, repeated area patterns, and point symbols into geometry and symbol instances. In Vulkan, pattern symbols, depth glyphs, and text share the symbol texture atlas.
-6. Cache GPU-ready triangle vertices, line vertices, and symbol instances. The scene key includes the bytes from all selected cells and their available updates, the chart-processing code, and the atlas checksum. A warm launch loads the compiled buffers and the atlas from disk. The renderer uploads them once, draws in up to three batches, and presents frames on demand.
+5. Compile complex lines, area patterns, labels, and symbols into geometry and symbol instances. Clip pattern tiles at polygon boundaries and holes. In Vulkan, pattern symbols, depth glyphs, and text share the symbol texture atlas.
+6. Cache GPU-ready geometry, symbol instances, and source feature details. The scene key includes the selected cells and updates, the portrayal settings, the chart-processing code, and the atlas checksum. A warm launch loads the compiled buffers and the atlas from disk. The renderer uploads them once, draws in up to three batches, and presents frames on demand.
 
 Sources, the atlas, and compiled scenes live under `$XDG_CACHE_HOME/chart-experiment2`, or `~/.cache/chart-experiment2` if the variable is unset. Use `--cache-dir DIR` to move them. After the first run, `--offline` reuses local assets, and `--prepare-only` works without a desktop session. The chart and portrayal assets are downloaded from their publishers at run time.
 
 ## Portrayal coverage
 
-Chart 1 uses the traditional point symbols and symbolized boundaries from the S-101 portrayal catalogue. The S-57 adapter passes converted point, curve, and surface features to the catalogue's Lua rules, then draws their generated symbols, lines, fills, and labels. The renderer resolves the Chart 1 demonstration objects' explicit instructions against the same catalogue. Ordinary S-57 geographic charts use a simplified display profile. The viewer is an experimental implementation with partial coverage of the S-101 instruction set. Use approved systems for navigation.
+The S-57 adapter runs the catalogue's Lua portrayal rules on both Chart 1 and geographic ENCs. It renders the generated symbols, lines, fills, and labels, including light characteristics, railway and runway styles, dikes, tunnels, and radar reference lines. Chart 1 demonstration objects resolve their explicit instructions against the same catalogue. The viewer has partial coverage of the S-101 instruction set and uses the current S-101 artwork for supported features. Use approved systems for navigation.
 
-The GitHub Actions workflow builds on Debian Trixie amd64 and arm64. It checks the downloads, offline cache reuse, vector PDF export, SPIR-V, and Vulkan presentation under Mesa Lavapipe. Run the same smoke test locally with `bash tests/smoke.sh build/chart-experiment2` after installing `poppler-utils`, `xvfb`, `xauth` and `vulkan-validationlayers`.
+The GitHub Actions workflow builds on Debian Trixie amd64 and arm64. It checks the downloads, offline cache reuse, vector PDF export, SPIR-V, and Vulkan presentation under Mesa Lavapipe. Run the same smoke test locally with `bash tests/smoke.sh build/chart-experiment2` after installing `poppler-utils`, `python3-gdal`, `xvfb`, `xauth` and `vulkan-validationlayers`. Pass a corrected Chart 1 ZIP as the second argument to test that archive too.
+
+The **Render NOAA US1 ENCs** workflow discovers the active `US1*` cells from NOAA's [individual ENC catalog](https://www.charts.noaa.gov/ENCs/ENCsIndv.shtml). It downloads and renders each cell with Vulkan and publishes the PNGs and a manifest as a workflow artifact.

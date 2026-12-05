@@ -1,4 +1,5 @@
 #include "vulkan_viewer.hpp"
+#include "feature_info.hpp"
 
 #include <SDL.h>
 #include <SDL_vulkan.h>
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -105,6 +107,35 @@ float srgb_to_linear(float color) {
 bool is_srgb(VkFormat format) {
     return format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_R8G8B8A8_SRGB ||
            format == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+}
+
+std::string dialog_preview(std::string_view details) {
+    constexpr std::size_t line_width = 68;
+    constexpr int line_budget = 17;
+    std::string message;
+    for (int line = 0; line < line_budget && !details.empty(); ++line) {
+        const auto newline = details.find('\n');
+        auto count = std::min({newline, line_width, details.size()});
+        if (count == line_width && count < details.size() && newline > count) {
+            if (const auto space = details.rfind(' ', count); space != details.npos && space > line_width / 2) {
+                count = space;
+            } else {
+                while ((static_cast<unsigned char>(details[count]) & 0xc0U) == 0x80U) {
+                    --count;
+                }
+            }
+        }
+        message.append(details.substr(0, count));
+        message += '\n';
+        details.remove_prefix(count);
+        if (details.starts_with(' ') || details.starts_with('\n')) {
+            details.remove_prefix(1);
+        }
+    }
+    if (!details.empty()) {
+        message += "Copy details for the complete record.";
+    }
+    return message;
 }
 
 class Viewer {
@@ -788,6 +819,9 @@ private:
             VkVertexInputAttributeDescription{3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(SymbolInstance, u0)},
             VkVertexInputAttributeDescription{4, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(SymbolInstance, rotation)},
             VkVertexInputAttributeDescription{5, 0, VK_FORMAT_R32_SFLOAT, offsetof(SymbolInstance, world_units_per_pixel)},
+            VkVertexInputAttributeDescription{6, 0, VK_FORMAT_R16G16B16A16_UINT, offsetof(SymbolInstance, clip_triangle)},
+            VkVertexInputAttributeDescription{7, 0, VK_FORMAT_R16G16_UINT,
+                                              offsetof(SymbolInstance, clip_triangle) + 4 * sizeof(std::uint16_t)},
         };
         auto vertices = vk_struct<VkPipelineVertexInputStateCreateInfo>(
             VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
@@ -1018,6 +1052,72 @@ private:
         scale_ = new_scale;
     }
 
+    void inspect_at(int screen_x, int screen_y) {
+        SDL_SetWindowTitle(window_, options_.title.c_str());
+        if (!feature_index_) {
+            feature_index_.emplace(scene_.features);
+        }
+        int width{}, height{};
+        SDL_GetWindowSize(window_, &width, &height);
+        const auto x = center_x_ + (screen_x - width / 2.0) / scale_;
+        const auto y = center_y_ - (screen_y - height / 2.0) / scale_;
+        const auto hits = feature_index_->pick(x, y, 12.0 / scale_, 1000.0 / (0.28 * scale_));
+        if (hits.empty()) {
+            if (SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Chart feature",
+                                         "No chart feature at this location and scale.", window_) != 0) {
+                const auto title = options_.title + " | No chart feature at this location and scale";
+                SDL_SetWindowTitle(window_, title.c_str());
+            }
+            return;
+        }
+        std::size_t selected{};
+        for (;;) {
+            const auto& hit = hits[selected];
+            std::ostringstream info;
+            info << feature_title(*hit.feature) << '\n' << hit.feature->source_cell << '\n';
+            if (hit.sounding_depth) {
+                info << "Depth: " << *hit.sounding_depth << " m\n";
+            }
+            info << hit.feature->attributes;
+            const auto details = std::move(info).str();
+            const auto message = dialog_preview(details);
+            const auto title = "Chart feature " + std::to_string(selected + 1) + " of " +
+                std::to_string(hits.size());
+            constexpr int close = 0, previous = 1, next = 2, copy = 3;
+            std::array<SDL_MessageBoxButtonData, 4> buttons{};
+            int count{};
+            if (selected > 0) {
+                buttons[count++] = {0, previous, "Previous"};
+            }
+            if (selected + 1 < hits.size()) {
+                buttons[count++] = {0, next, "Next"};
+            }
+            buttons[count++] = {0, copy, "Copy details"};
+            buttons[count++] = {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT,
+                                close, "Close"};
+            const SDL_MessageBoxData dialog{SDL_MESSAGEBOX_INFORMATION, window_, title.c_str(),
+                                            message.c_str(), count, buttons.data(), nullptr};
+            int action{};
+            if (SDL_ShowMessageBox(&dialog, &action) != 0) {
+                std::clog << details;
+                const auto copied = SDL_SetClipboardText(details.c_str()) == 0;
+                const auto status = options_.title + " | " + feature_title(*hit.feature) +
+                    (copied ? " (details copied)" : " (details in terminal)");
+                SDL_SetWindowTitle(window_, status.c_str());
+                break;
+            }
+            if (action == previous) {
+                --selected;
+            } else if (action == next) {
+                ++selected;
+            } else if (action == copy) {
+                SDL_SetClipboardText(details.c_str());
+            } else {
+                break;
+            }
+        }
+    }
+
     void handle_event(const SDL_Event& event, bool& running, bool& dirty) {
         switch (event.type) {
         case SDL_QUIT:
@@ -1045,6 +1145,12 @@ private:
                 break;
             default:
                 break;
+            }
+            break;
+        case SDL_MOUSEBUTTONUP:
+            if (event.button.button == SDL_BUTTON_RIGHT) {
+                inspect_at(event.button.x, event.button.y);
+                dirty = true;
             }
             break;
         case SDL_MOUSEMOTION:
@@ -1129,6 +1235,7 @@ private:
     double center_y_{};
     double scale_{};
     double fitted_scale_{};
+    std::optional<FeatureIndex> feature_index_;
 };
 
 } // namespace

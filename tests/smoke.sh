@@ -2,6 +2,8 @@
 set -euo pipefail
 
 viewer=$(realpath "${1:?Pass the chart-experiment2 executable}")
+corrected_archive=${2:-}
+test_dir=$(dirname -- "$(realpath "${BASH_SOURCE[0]}")")
 work_dir=$(mktemp -d)
 trap 'rm -rf -- "$work_dir"' EXIT
 
@@ -25,6 +27,10 @@ run_and_record "$work_dir/default-warm.log" "$viewer" --cache-dir "$cache_dir" -
 grep -Fq 'Scene cache hit' "$work_dir/default-warm.log"
 grep -Fq 'Portrayal atlas cache hit' "$work_dir/default-warm.log"
 grep -Fq '(14 cells,' "$work_dir/default-warm.log"
+run_and_record "$work_dir/default-explicit.log" "$viewer" --cache-dir "$cache_dir" --offline --prepare-only \
+    --safety-depth 8 --safety-contour 10 --shallow-contour 5 --deep-contour 30 \
+    --depth-shades 4 --shallow-pattern off --contour-labels on --symbols traditional --boundaries symbolized
+grep -Fq 'Scene cache hit S-57 Chart 1' "$work_dir/default-explicit.log"
 run_and_record "$work_dir/panels.log" "$viewer" --cache-dir "$cache_dir" --offline --list-panels
 test "$(grep -Ec '^AA[45]C1[A-Z0-9]{3}( |$)' "$work_dir/panels.log")" -eq 14
 run_and_record "$work_dir/overview.log" "$viewer" --cache-dir "$cache_dir" --offline --panel AA4C1XMS --prepare-only
@@ -37,6 +43,13 @@ grep -Eq '^AA5C1QO2 ready .* [1-9][0-9]* symbol instances\)' "$work_dir/panel.lo
 run_and_record "$work_dir/noaa-cold.log" "$viewer" --cache-dir "$cache_dir" --cell US5BOSCD --prepare-only
 grep -Fq 'Scene cache miss' "$work_dir/noaa-cold.log"
 grep -Fq ', 0 rule errors, 0 missing symbols)' "$work_dir/noaa-cold.log"
+grep -Eq 'S-101 geometry portrayal used [1-9][0-9]* catalogue rules' "$work_dir/noaa-cold.log"
+if [ -n "${CHART_GEOMETRY_TEST:-}" ]; then
+    catalogues=("$cache_dir/portrayal/"*.zip)
+    test "${#catalogues[@]}" -eq 1
+    test -f "${catalogues[0]}"
+    "$CHART_GEOMETRY_TEST" "${catalogues[0]}"
+fi
 
 check_vector_pdf() {
     local name=$1 expected_label=$2
@@ -52,23 +65,64 @@ check_vector_pdf() {
     awk 'NR > 2 && NF { print > "/dev/stderr"; has_images = 1 } END { exit has_images }' \
         "$work_dir/$name-images.log"
     pdftotext -layout "$document" "$work_dir/$name-text.log"
-    grep -Fiq "$expected_label" "$work_dir/$name-text.log"
+    if [ -n "$expected_label" ]; then
+        grep -Fiq "$expected_label" "$work_dir/$name-text.log"
+    fi
+}
+
+check_portrayals_differ() {
+    local first=$1 second=$2 description=$3 scale=$4
+    local name
+    for name in "$first" "$second"; do
+        if [ ! -f "$work_dir/$name-$scale.ppm" ]; then
+            pdftoppm -singlefile -scale-to "$scale" "$work_dir/$name.pdf" "$work_dir/$name-$scale"
+        fi
+    done
+    if cmp -s "$work_dir/$first-$scale.ppm" "$work_dir/$second-$scale.ppm"; then
+        printf '%s rendered identically\n' "$description" >&2
+        exit 1
+    fi
 }
 
 check_vector_pdf full-chart 'ECDIS SYMBOLS' --chart1
 grep -Fq 'Scene cache hit S-57 Chart 1' "$work_dir/full-chart-export.log"
+if [ -n "$corrected_archive" ]; then
+    check_vector_pdf corrected-chart 'ECDIS SYMBOLS' --chart1-archive "$corrected_archive"
+    grep -Fq '(14 cells,' "$work_dir/corrected-chart-export.log"
+fi
 check_vector_pdf depths-panel 'quality of data' --panel AA5C1HIO
+check_vector_pdf depths-two-shades 'quality of data' --panel AA5C1HIO --depth-shades 2
+check_portrayals_differ depths-panel depths-two-shades 'Two- and four-shade depth areas' 500
+check_vector_pdf depths-low-safety 'quality of data' --panel AA5C1HIO --safety-depth 3
+check_portrayals_differ depths-panel depths-low-safety 'Safety depths of 8 and 3 metres' 500
+check_vector_pdf depths-no-labels 'quality of data' --panel AA5C1HIO --contour-labels off
+check_portrayals_differ depths-panel depths-no-labels 'Optional contour labels on and off' 500
+check_vector_pdf depths-shallow-pattern 'quality of data' --panel AA5C1HIO --shallow-pattern on
+check_portrayals_differ depths-panel depths-shallow-pattern 'Shallow pattern on and off' 500
+"${CHART_TEST_PYTHON:-python3}" "$test_dir/shallow_pattern.py" "$viewer" "$cache_dir" "$work_dir"
 check_vector_pdf route-panel '090 deg' --panel AA5C1MOO --pdf-scale 14000
 check_vector_pdf aids-panel 'LFl W 10s' --panel AA5C1PRS --pdf-scale 14000
+grep -Fq '311 deg' "$work_dir/aids-panel-text.log"
+grep -Fq 'Fl(3) G 12s' "$work_dir/aids-panel-text.log"
+check_vector_pdf buoy-traditional 'Buoys and beacons (Q)' --panel AA5C1QO1 --pdf-scale 14000
+check_vector_pdf buoy-simplified 'Buoys and beacons (Q)' --panel AA5C1QO1 --pdf-scale 14000 --symbols simplified
+grep -Fq 'Scene cache miss AA5C1QO1' "$work_dir/buoy-simplified-export.log"
+run_and_record "$work_dir/buoy-simplified-warm.log" "$viewer" --cache-dir "$cache_dir" --offline \
+    --panel AA5C1QO1 --symbols simplified --prepare-only
+grep -Fq 'Scene cache hit AA5C1QO1' "$work_dir/buoy-simplified-warm.log"
+check_portrayals_differ buoy-traditional buoy-simplified 'Traditional and simplified buoy symbols' 500
+check_vector_pdf noaa-boston '' --cell US5BOSCD
+grep -Eq '(L?Fl|Q)(\([0-9]+\))?[[:blank:]]*[WRGY][[:blank:]]*[0-9]+(\.[0-9]+)?s' \
+    "$work_dir/noaa-boston-text.log"
+run_and_record "$work_dir/noaa-fog-signals.log" env -u DISPLAY -u WAYLAND_DISPLAY \
+    "$viewer" --cache-dir "$cache_dir" --offline --cell US5BOSCD --feature-info FOGSIG
+grep -Fq 'Scene cache hit US5BOSCD' "$work_dir/noaa-fog-signals.log"
+grep -Fq 'Signal group (SIGGRP): (1)' "$work_dir/noaa-fog-signals.log"
+grep -Fq 'Signal period (SIGPER): 10 s' "$work_dir/noaa-fog-signals.log"
+grep -Fq 'Signal sequence (SIGSEQ): 01.0+(09.0)' "$work_dir/noaa-fog-signals.log"
 check_vector_pdf colour-day 'colour test diagram' --panel AA5C1WOO --pdf-scale 14000 --palette day
 check_vector_pdf colour-dusk 'colour test diagram' --panel AA5C1WOO --pdf-scale 14000 --palette dusk
-for palette in day dusk; do
-    pdftoppm -singlefile -scale-to 128 "$work_dir/colour-$palette.pdf" "$work_dir/colour-$palette"
-done
-if cmp -s "$work_dir/colour-day.ppm" "$work_dir/colour-dusk.ppm"; then
-    printf '%s\n' 'Day and dusk exports rendered identically' >&2
-    exit 1
-fi
+check_portrayals_differ colour-day colour-dusk 'Day and dusk exports' 128
 
 export XDG_RUNTIME_DIR="$work_dir/runtime"
 mkdir -m 700 "$XDG_RUNTIME_DIR"

@@ -1,6 +1,7 @@
 #include "chart1_instructions.hpp"
 
 #include <cairo.h>
+#include <glib.h>
 
 #include <algorithm>
 #include <charconv>
@@ -60,11 +61,14 @@ std::optional<std::string> text_literal(std::string_view field) {
     }
     field.remove_prefix(1);
     field.remove_suffix(1);
+    if (!g_utf8_validate(field.data(), static_cast<gssize>(field.size()), nullptr)) {
+        return std::nullopt;
+    }
     std::string text;
     text.reserve(field.size());
     for (std::size_t i = 0; i < field.size(); ++i) {
         const auto code = static_cast<unsigned char>(field[i]);
-        if (code < 32 || code > 126) {
+        if (code < 32 || code == 127) {
             return std::nullopt;
         }
         if (code == '\'') {
@@ -190,13 +194,14 @@ std::vector<Chart1Glyph> make_chart1_glyphs(int raster_pixels_per_mm, std::uint3
 
     std::vector<Chart1Glyph> glyphs;
     glyphs.reserve(chart1_glyph_count);
-    for (char code = '!'; code <= '~'; ++code) {
+    const auto rasterize = [&](char32_t code) {
         cairo_set_operator(context.get(), CAIRO_OPERATOR_CLEAR);
         cairo_paint(context.get());
         cairo_set_operator(context.get(), CAIRO_OPERATOR_OVER);
         cairo_set_source_rgba(context.get(), 1, 1, 1, 1);
         cairo_move_to(context.get(), 0, font.ascent);
-        const char text[] = {code, '\0'};
+        char text[7]{};
+        g_unichar_to_utf8(code, text);
         cairo_show_text(context.get(), text);
         check_cairo(cairo_status(context.get()));
         cairo_surface_flush(surface.get());
@@ -223,7 +228,14 @@ std::vector<Chart1Glyph> make_chart1_glyphs(int raster_pixels_per_mm, std::uint3
         }
         glyphs.push_back(std::move(glyph));
         glyphs.push_back(std::move(magenta));
+    };
+    for (auto code = U'!'; code <= U'~'; ++code) {
+        rasterize(code);
     }
+    for (char32_t code = 0xa1U; code <= 0xffU; ++code) {
+        rasterize(code);
+    }
+    rasterize(U'∞');
     return glyphs;
 }
 

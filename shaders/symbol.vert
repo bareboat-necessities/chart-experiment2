@@ -6,6 +6,8 @@ layout(location = 2) in vec2 anchor_px;
 layout(location = 3) in vec4 uv_rectangle;
 layout(location = 4) in vec2 rotation_and_max_scale;
 layout(location = 5) in float world_units_per_pixel;
+layout(location = 6) in uvec4 clip_triangle_ab;
+layout(location = 7) in uvec2 clip_triangle_c;
 layout(location = 0) out vec2 texture_coords;
 
 layout(push_constant) uniform View {
@@ -20,6 +22,11 @@ layout(push_constant) uniform View {
 void main() {
     const vec2 corners[4] = vec2[4](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0));
     vec2 corner = corners[gl_VertexIndex];
+    if (any(notEqual(clip_triangle_ab, uvec4(0))) || any(notEqual(clip_triangle_c, uvec2(0)))) {
+        // A clipped tile contributes one triangle to the shared triangle-strip draw.
+        uvec2 vertices[3] = uvec2[3](clip_triangle_ab.xy, clip_triangle_ab.zw, clip_triangle_c);
+        corner = vec2(vertices[min(gl_VertexIndex, 2)]) / 65535.0;
+    }
     texture_coords = mix(uv_rectangle.xy, uv_rectangle.zw, corner);
     float max_scale = rotation_and_max_scale.y;
     if (max_scale > 0.0 && view.scale_denominator > max_scale) {

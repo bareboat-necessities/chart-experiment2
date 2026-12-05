@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -26,11 +27,16 @@ struct ChartBounds {
     float max_y{};
 };
 
+// Three vertices in normalized sprite coordinates. A zero triangle denotes a full sprite.
+using SymbolClipTriangle = std::array<std::uint16_t, 6>;
+inline constexpr double symbol_clip_extent = 65'535.0;
+
 struct EncMotif {
     std::string glyph;
     float metres_per_mm;
     float rotation_degrees;
     std::optional<ChartBounds> clip;
+    SymbolClipTriangle clip_triangle{};
 };
 
 struct EncPoint {
@@ -40,6 +46,7 @@ struct EncPoint {
     std::vector<std::pair<std::string, std::string>> attributes;
     std::optional<EncMotif> motif{};
     float world_units_per_pixel{};
+    double safety_contour{-1};
 };
 
 struct Sounding {
@@ -53,12 +60,26 @@ struct Sounding {
     std::uint32_t status{};
 };
 
+struct FeatureInfo {
+    ChartBounds bounds;
+    float max_scale{};
+    // zero for points, one for curves, two for surfaces.
+    std::uint8_t dimension{};
+    std::string acronym;
+    std::string name;
+    std::string source_cell;
+    std::string attributes;
+    std::vector<std::uint8_t> geometry;
+};
+
 struct EncScene {
     ChartBounds bounds;
     std::vector<ChartVertex> triangles;
     std::vector<ChartVertex> lines;
     std::vector<EncPoint> points;
     std::vector<Sounding> soundings;
+    std::vector<FeatureInfo> features;
+    float compilation_scale{14'000.0F};
 };
 
 struct SymbolInstance {
@@ -76,6 +97,7 @@ struct SymbolInstance {
     float max_scale{};     // SCAMIN denominator; zero when unbounded.
     // Positive scales in chart units, zero fixes pixel size, negative shrinks only when zoomed out.
     float world_units_per_pixel{};
+    SymbolClipTriangle clip_triangle{};
 };
 
 struct AtlasImage {
@@ -89,6 +111,7 @@ struct RenderScene {
     std::vector<ChartVertex> triangles;
     std::vector<ChartVertex> lines;
     std::vector<SymbolInstance> symbols;
+    std::vector<FeatureInfo> features;
     AtlasImage atlas;
     std::uint32_t background{rgba(147, 174, 187)};
 };

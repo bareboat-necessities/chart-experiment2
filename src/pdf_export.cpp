@@ -7,6 +7,7 @@
 #include <cairo.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -116,6 +117,58 @@ Page fit_page(const ChartBounds& bounds, double scale_denominator) {
             page_height / 2.0 + center_y * scale};
 }
 
+double symbol_scale(const SymbolInstance& instance, const Page& page, double scale_denominator) {
+    if (instance.max_scale > 0.0F && scale_denominator > instance.max_scale) {
+        return 0.0;
+    }
+    const auto world_scale = std::abs(instance.world_units_per_pixel) * page.scale;
+    if (instance.world_units_per_pixel == 0.0F) {
+        return points_per_display_pixel;
+    }
+    return instance.world_units_per_pixel < 0.0F ? std::min(world_scale, points_per_display_pixel)
+                                                   : world_scale;
+}
+
+void extend_page_for_symbols(Page& page, const std::vector<SymbolInstance>& instances) {
+    const auto scale_denominator = 1.0 / (page.scale * metres_per_point);
+    double left = 0.0;
+    double top = 0.0;
+    double right = page.width;
+    double bottom = page.height;
+    for (const auto& instance : instances) {
+        const auto scale = symbol_scale(instance, page, scale_denominator);
+        if (scale == 0.0 || instance.clip_triangle != SymbolClipTriangle{}) {
+            continue;
+        }
+        const auto x = page.x(instance.x);
+        const auto y = page.y(instance.y);
+        const auto cosine = std::cos(instance.rotation);
+        const auto sine = std::sin(instance.rotation);
+        const std::array offsets_x{-instance.anchor_x, instance.width - instance.anchor_x};
+        const std::array offsets_y{-instance.anchor_y, instance.height - instance.anchor_y};
+        for (const auto dx : offsets_x) {
+            for (const auto dy : offsets_y) {
+                const auto px = x + (cosine * dx - sine * dy) * scale;
+                const auto py = y + (sine * dx + cosine * dy) * scale;
+                left = std::min(left, px);
+                top = std::min(top, py);
+                right = std::max(right, px);
+                bottom = std::max(bottom, py);
+            }
+        }
+    }
+    // Preserve the requested chart scale and the original margins unless a
+    // visible symbol would overhang the page.
+    constexpr double overhang_margin = 2.0;
+    page.origin_x -= left < 0.0 ? left - overhang_margin : 0.0;
+    page.origin_y -= top < 0.0 ? top - overhang_margin : 0.0;
+    page.width = right - left + overhang_margin * ((left < 0.0) + (right > page.width));
+    page.height = bottom - top + overhang_margin * ((top < 0.0) + (bottom > page.height));
+    if (page.width > maximum_pdf_page_side || page.height > maximum_pdf_page_side) {
+        throw std::invalid_argument("PDF page scale with visible symbols is outside the supported range");
+    }
+}
+
 void set_color(cairo_t* context, std::uint32_t rgba_color) {
     const auto channel = [rgba_color](unsigned int shift) {
         return static_cast<double>((rgba_color >> shift) & 0xffU) / 255.0;
@@ -169,20 +222,40 @@ void draw_symbols(cairo_t* context, const Page& page, const std::vector<SymbolIn
     }
     PdfSymbols symbols(atlas);
     const double scale_denominator = 1.0 / (page.scale * metres_per_point);
-    for (const auto& instance : instances) {
-        if (instance.max_scale > 0.0F && scale_denominator > instance.max_scale) {
+    for (std::size_t index = 0; index < instances.size();) {
+        const auto& instance = instances[index++];
+        const auto scale = symbol_scale(instance, page, scale_denominator);
+        if (scale == 0.0) {
             continue;
-        }
-        double scale = points_per_display_pixel;
-        if (instance.world_units_per_pixel != 0.0F) {
-            const auto world_scale = std::abs(instance.world_units_per_pixel) * page.scale;
-            scale = instance.world_units_per_pixel < 0 ? std::min(world_scale, scale) : world_scale;
         }
         cairo_save(context);
         cairo_translate(context, page.x(instance.x), page.y(instance.y));
         cairo_rotate(context, instance.rotation);
         cairo_scale(context, scale, scale);
         cairo_translate(context, -instance.anchor_x, -instance.anchor_y);
+        if (instance.clip_triangle != SymbolClipTriangle{}) {
+            const auto append_clip = [context, &instance](const SymbolClipTriangle& triangle) {
+                const double dx = instance.width / symbol_clip_extent;
+                const double dy = instance.height / symbol_clip_extent;
+                cairo_move_to(context, triangle[0] * dx, triangle[1] * dy);
+                cairo_line_to(context, triangle[2] * dx, triangle[3] * dy);
+                cairo_line_to(context, triangle[4] * dx, triangle[5] * dy);
+                cairo_close_path(context);
+            };
+            append_clip(instance.clip_triangle);
+            // Union the tile's triangles before drawing its SVG to avoid internal seams.
+            while (index < instances.size()) {
+                const auto& next = instances[index];
+                if (next.clip_triangle == SymbolClipTriangle{} || next.x != instance.x || next.y != instance.y ||
+                    next.u0 != instance.u0 || next.v0 != instance.v0 ||
+                    next.world_units_per_pixel != instance.world_units_per_pixel) {
+                    break;
+                }
+                append_clip(next.clip_triangle);
+                ++index;
+            }
+            cairo_clip(context);
+        }
         symbols.draw(context, instance);
         cairo_restore(context);
     }
@@ -195,7 +268,8 @@ void export_pdf(const std::filesystem::path& destination, const RenderScene& sce
     if (scene.triangles.size() % 3 != 0 || scene.lines.size() % 2 != 0) {
         throw std::runtime_error("Cannot export an incomplete chart geometry batch");
     }
-    const auto page = fit_page(scene.bounds, scale_denominator);
+    auto page = fit_page(scene.bounds, scale_denominator);
+    extend_page_for_symbols(page, scene.symbols);
     PdfFile file(destination);
     {
         using Surface = std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)>;

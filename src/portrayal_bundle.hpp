@@ -16,8 +16,8 @@ struct CatalogueSymbols {
     std::unordered_map<std::string, std::string> svg;
 };
 
-inline std::string chart1_glyph_name(char code, bool magenta) {
-    return (magenta ? "$M_" : "$G_") + std::to_string(static_cast<unsigned char>(code));
+inline std::string chart1_glyph_name(char32_t code, bool magenta) {
+    return (magenta ? "$M_" : "$G_") + std::to_string(static_cast<unsigned>(code));
 }
 
 std::unordered_map<std::string, std::string> load_catalogue_rules(

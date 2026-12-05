@@ -1,6 +1,7 @@
 #pragma once
 
 #include "palette.hpp"
+#include "portrayal_settings.hpp"
 #include "scene.hpp"
 
 #include <filesystem>
@@ -11,7 +12,7 @@
 
 namespace chart {
 
-inline constexpr std::string_view portrayal_cache_version = "s101-2.1.0-atlas-v3";
+inline constexpr std::string_view portrayal_cache_version = "s101-2.1.0-atlas-v4";
 inline constexpr std::string_view portrayal_catalogue_url =
     "https://registry.iho.int/cmm/downLoad.do?idx=1138";
 inline constexpr std::string_view portrayal_catalogue_sha256 =
@@ -52,9 +53,10 @@ PortrayalAtlas load_portrayal_atlas(const std::filesystem::path& cache_directory
 
 class S101GeometryPortrayal {
 public:
-    explicit S101GeometryPortrayal(const std::filesystem::path& catalogue, double safety_depth = 10.0);
+    S101GeometryPortrayal(const std::filesystem::path& catalogue, const PortrayalSettings& settings);
     ~S101GeometryPortrayal();
 
+    void set_safety_contour(double depth);
     std::vector<std::string> commands(const EncPoint& feature, int primitive);
 
 private:
@@ -63,6 +65,6 @@ private:
 };
 
 MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
-                     std::vector<SymbolInstance>& symbols, double safety_depth = 10.0, bool chart1 = false);
+                     std::vector<SymbolInstance>& symbols, const PortrayalSettings& settings, bool chart1);
 
 } // namespace chart
