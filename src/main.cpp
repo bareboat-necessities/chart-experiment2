@@ -6,6 +6,7 @@
 #include "feature_info.hpp"
 #include "pdf_export.hpp"
 #include "portrayal.hpp"
+#include "portrayal_dates.hpp"
 #include "portrayal_settings.hpp"
 #include "vulkan_viewer.hpp"
 
@@ -55,6 +56,8 @@ struct PortrayalOverrides {
     std::optional<bool> simplified_symbols;
     std::optional<bool> plain_boundaries;
     std::optional<bool> data_quality;
+    std::optional<bool> shallow_water_dangers;
+    std::optional<PortrayalDateRange> date_range;
 };
 
 struct Options {
@@ -117,6 +120,10 @@ Portrayal
                         Choose the area boundary style
   --data-quality on|off
                         Show bathymetric data quality
+  --shallow-water-dangers on|off
+                        Use isolated-danger symbols for hazards in shallow water
+  --date-range YYYY-MM-DD,YYYY-MM-DD
+                        Display date-dependent features active in the inclusive range
   --feature-info ACRONYM
                         List chart features and attributes of this S-57 class
 )";
@@ -147,6 +154,18 @@ bool parse_switch(std::string_view arg, std::string_view value, std::string_view
     throw std::invalid_argument(std::string(arg) + " requires " + std::string(enabled) + " or " + std::string(disabled));
 }
 
+PortrayalDateRange parse_date_range(std::string_view value) {
+    const auto split = value.find(',');
+    if (split != std::string_view::npos) {
+        const auto first = parse_portrayal_date(value.substr(0, split));
+        const auto last = parse_portrayal_date(value.substr(split + 1));
+        if (first && last && *first <= *last) {
+            return {*first, *last};
+        }
+    }
+    throw std::invalid_argument("--date-range requires two dates as YYYY-MM-DD,YYYY-MM-DD in chronological order");
+}
+
 PortrayalSettings portrayal_settings(const PortrayalOverrides& overrides, bool chart_one) {
     PortrayalSettings settings;
     settings.chart_one = chart_one;
@@ -160,6 +179,8 @@ PortrayalSettings portrayal_settings(const PortrayalOverrides& overrides, bool c
     settings.simplified_symbols = overrides.simplified_symbols.value_or(!chart_one);
     settings.plain_boundaries = overrides.plain_boundaries.value_or(!chart_one);
     settings.data_quality = overrides.data_quality;
+    settings.shallow_water_dangers = overrides.shallow_water_dangers.value_or(false);
+    settings.date_range = overrides.date_range;
     if (!settings.two_shades &&
         (settings.shallow_contour > settings.safety_contour || settings.safety_contour > settings.deep_contour)) {
         throw std::invalid_argument("four depth shades require shallow contour <= safety contour <= deep contour");
@@ -175,7 +196,12 @@ std::string portrayal_cache_suffix(const PortrayalSettings& settings) {
         << ':' << settings.shallow_contour << ':' << settings.deep_contour
         << ':' << settings.two_shades << settings.shallow_pattern << settings.show_contour_labels
         << settings.simplified_symbols << settings.plain_boundaries << settings.chart_one
+        << settings.shallow_water_dangers
         << ':' << (settings.data_quality ? (*settings.data_quality ? "on" : "off") : "default");
+    if (settings.date_range) {
+        out << ':' << settings.date_range->first.time_since_epoch().count()
+            << ',' << settings.date_range->last.time_since_epoch().count();
+    }
     return std::move(out).str();
 }
 
@@ -260,6 +286,10 @@ Options parse_options(int argc, char** argv) {
             options.portrayal.plain_boundaries = parse_switch(arg, value(), "plain", "symbolized");
         } else if (arg == "--data-quality") {
             options.portrayal.data_quality = parse_switch(arg, value(), "on", "off");
+        } else if (arg == "--shallow-water-dangers") {
+            options.portrayal.shallow_water_dangers = parse_switch(arg, value(), "on", "off");
+        } else if (arg == "--date-range") {
+            options.portrayal.date_range = parse_date_range(value());
         } else if (arg == "--feature-info") {
             options.feature_info = value();
         } else if (arg == "--frames") {

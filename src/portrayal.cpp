@@ -33,7 +33,7 @@ constexpr std::size_t pixel_limit = atlas_width * atlas_height_limit * 4U;
 constexpr std::size_t archive_limit = 4U * 1024U * 1024U;
 constexpr std::size_t sha256_bytes = 32;
 constexpr std::size_t official_symbol_count = 725;
-constexpr std::size_t atlas_entry_count = official_symbol_count + chart1_glyph_count;
+constexpr std::size_t atlas_entry_count = official_symbol_count + 2U + chart1_glyph_count;
 constexpr std::string_view bundle_name = "Signed101_PC_2.1.0.zip";
 constexpr std::string_view inner_archive = "S-101/CATALOGUES/101_PC_2.1.0.zip";
 constexpr std::string_view catalogue_prefix = "S-101_Portrayal-Catalogue-2.1.0/PortrayalCatalog/";
@@ -197,6 +197,7 @@ struct Raster {
     float anchor_x;
     float anchor_y;
     Bytes pixels;
+    float advance{};
 };
 
 void extend_transparent_colors(Raster& raster) {
@@ -328,7 +329,7 @@ CatalogueSymbols read_symbols(std::span<const std::uint8_t> archive, ChartPalett
 
     CatalogueSymbols symbols;
     symbols.stylesheet = std::move(css->second);
-    symbols.svg.reserve(official_symbol_count);
+    symbols.svg.reserve(official_symbol_count + 2U);
     for (auto& [path, source] : entries) {
         if (path.ends_with(".svg")) {
             if (!symbols.svg.emplace(std::filesystem::path(path).stem().string(), std::move(source)).second) {
@@ -336,6 +337,20 @@ CatalogueSymbols read_symbols(std::span<const std::uint8_t> archive, ChartPalett
             }
         }
     }
+    // The S-52 default for NEWOBJ has no S-101 asset. A cutout keeps the
+    // exclamation mark readable over any underlying area in all palettes.
+    constexpr auto new_object_shape = R"svg( viewBox="-3 -3 6 6">
+        <path class="fCHMGD" fill-rule="evenodd" d="
+            M -3,0 A 3,3 0 1 0 3,0 A 3,3 0 1 0 -3,0 Z
+            M -.55,-1.9 H .55 L .32,.55 H -.32 Z
+            M -.42,1 H .42 V 1.8 H -.42 Z"/>
+        </svg>)svg";
+    const auto new_object_svg = [&](std::string_view dimensions) {
+        return std::string(R"(<svg xmlns="http://www.w3.org/2000/svg" )") +
+            std::string(dimensions) + new_object_shape;
+    };
+    symbols.svg.emplace("NEWOBJ01", new_object_svg(R"(width="6mm" height="6mm")"));
+    symbols.svg.emplace("NEWOBJ01L", new_object_svg(R"(width="1.6mm" height="1.6mm")"));
     return symbols;
 }
 
@@ -347,10 +362,12 @@ PortrayalAtlas pack_atlas(std::span<const std::uint8_t> archive, ChartPalette pa
     for (const auto& [name, source] : symbols.svg) {
         rasters.push_back(rasterize(name, source, symbols.stylesheet));
     }
+    constexpr float screen_size = portrayal_pixels_per_mm / portrayal_raster_pixels_per_mm;
     for (auto& glyph : make_chart1_glyphs(portrayal_raster_pixels_per_mm,
                                          colors.color("CHBLK"), colors.color("CHMGD"))) {
         Raster raster{chart1_glyph_name(glyph.code, glyph.magenta), glyph.width, glyph.height,
-                      0, 0, std::move(glyph.rgba)};
+                      glyph.baseline_x * screen_size, glyph.baseline_y * screen_size,
+                      std::move(glyph.rgba), glyph.advance * screen_size};
         extend_transparent_colors(raster);
         rasters.push_back(std::move(raster));
     }
@@ -391,7 +408,6 @@ PortrayalAtlas pack_atlas(std::span<const std::uint8_t> archive, ChartPalette pa
     atlas.image.rgba.resize(static_cast<std::size_t>(atlas_width * atlas_height * 4));
     const auto uv_x = [](int px) { return static_cast<float>(px) / atlas_width; };
     const auto uv_y = [=](int px) { return static_cast<float>(px) / static_cast<float>(atlas_height); };
-    constexpr float screen_size = portrayal_pixels_per_mm / portrayal_raster_pixels_per_mm;
     for (std::size_t index = 0; index < rasters.size(); ++index) {
         const auto& raster = rasters[index];
         const auto location = locations[index];
@@ -406,7 +422,8 @@ PortrayalAtlas pack_atlas(std::span<const std::uint8_t> archive, ChartPalette pa
                         static_cast<float>(raster.height) * screen_size,
                         raster.anchor_x, raster.anchor_y,
                         uv_x(location.x), uv_y(location.y),
-                        uv_x(location.x + raster.width), uv_y(location.y + raster.height)});
+                        uv_x(location.x + raster.width), uv_y(location.y + raster.height),
+                        raster.advance});
     }
     return atlas;
 }
@@ -435,7 +452,7 @@ void save_atlas(const std::filesystem::path& path, PortrayalAtlas& atlas) {
         append_u32(output, static_cast<std::uint32_t>(name.size()));
         output.insert(output.end(), name.begin(), name.end());
         for (auto value : {symbol.width, symbol.height, symbol.anchor_x, symbol.anchor_y,
-                           symbol.u0, symbol.v0, symbol.u1, symbol.v1}) {
+                           symbol.u0, symbol.v0, symbol.u1, symbol.v1, symbol.advance}) {
             append_u32(output, std::bit_cast<std::uint32_t>(value));
         }
     }
@@ -498,10 +515,10 @@ PortrayalAtlas read_atlas(const std::filesystem::path& path, ChartPalette palett
         const auto name = consume(input, read_u32(input));
         const AtlasSymbol symbol{read_float(input), read_float(input), read_float(input),
                                  read_float(input), read_float(input), read_float(input),
-                                 read_float(input), read_float(input)};
+                                 read_float(input), read_float(input), read_float(input)};
         const auto inserted = atlas.symbols.emplace(std::string(name.begin(), name.end()), symbol);
         if (name.empty() || name.size() > 32 || !inserted.second || symbol.width <= 0 ||
-            symbol.height <= 0 || symbol.u0 < 0 || symbol.v0 < 0 || symbol.u1 > 1 ||
+            symbol.height <= 0 || symbol.advance < 0 || symbol.u0 < 0 || symbol.v0 < 0 || symbol.u1 > 1 ||
             symbol.v1 > 1 || symbol.u0 >= symbol.u1 || symbol.v0 >= symbol.v1) {
             throw std::runtime_error("Invalid IHO S-101 atlas record");
         }
