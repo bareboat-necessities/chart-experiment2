@@ -197,6 +197,7 @@ struct PositionedSymbol {
     double rotation{};
     double offset_x{};
     double offset_y{};
+    int max_scale{};
 };
 
 struct PositionedText {
@@ -350,9 +351,15 @@ Style style_for(std::string_view acronym, const OGRFeature& feature, const Chart
         return {0, contour, Pass::water};
     }
     if (acronym == "M_NSYS") {
-        // Optional Chart 1 metadata overlay. Ordinary S-101 portrayal does not
-        // draw navigational-system regions.
-        return {.edge = coastline, .complex_line = number(feature, "ORIENT") ? "NAVARE51" : "MARSYS51"};
+        // Show the direction glyph at the detail scale of the Chart 1 insets.
+        const auto orientation = number(feature, "ORIENT");
+        Style style{.edge = coastline, .complex_line = orientation ? "NAVARE51" : "MARSYS51"};
+        if (orientation && *orientation >= 0 && *orientation <= 360) {
+            const auto system = number(feature, "MARSYS");
+            style.catalogue_symbols.push_back({.glyph = system == 1 ? "DIRBOYA1" :
+                (system == 2 ? "DIRBOYB1" : "DIRBOY01"), .rotation = *orientation, .max_scale = 5000});
+        }
+        return style;
     }
     if (acronym == "SWPARE") {
         // Plain-boundary instructions from S-101 HighConfidenceDepthArea.lua.
@@ -1071,14 +1078,18 @@ private:
     }
 
     void add_chart_instruction(XY position, const OGRFeature& feature, std::string instruction,
-                               bool catalogue_text = false) {
+                               bool catalogue_text = false, int max_scale = 0) {
         EncPoint point{static_cast<float>(position.x), static_cast<float>(position.y), "NEWOBJ", {}};
         point.attributes.emplace_back("SYMINS", std::move(instruction));
         if (catalogue_text) {
             point.attributes.emplace_back("S101_TEXT", "1");
         }
-        if (const auto scamin = number(feature, "SCAMIN")) {
-            point.attributes.emplace_back("SCAMIN", std::to_string(*scamin));
+        auto scamin = number(feature, "SCAMIN").value_or(0.0);
+        if (max_scale > 0 && (scamin <= 0 || max_scale < scamin)) {
+            scamin = max_scale;
+        }
+        if (scamin > 0) {
+            point.attributes.emplace_back("SCAMIN", std::to_string(scamin));
         }
         geometry_bounds_.include(position);
         scene_.points.push_back(std::move(point));
@@ -1090,7 +1101,7 @@ private:
             const auto offset_y = mark.offset_y * metres_per_mm_;
             const auto angle = std::fmod(std::fmod(mark.rotation, 360.0) + 360.0, 360.0);
             add_chart_instruction({center.x + offset_x, center.y + offset_y}, feature,
-                "SY(" + std::string(mark.glyph) + ',' + std::to_string(angle) + ')');
+                "SY(" + std::string(mark.glyph) + ',' + std::to_string(angle) + ')', false, mark.max_scale);
         }
         std::string text_block;
         for (const auto& text : style.catalogue_text) {
