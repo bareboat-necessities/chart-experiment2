@@ -291,7 +291,8 @@ def write_report(output, rows, revision, binary_sha):
     )
     (output / "summary.md").write_text(
         f"## ECDIS Chart 1 render checks\n\n{summary}\n\n{review}\n\n"
-        "The artifact includes an HTML review sheet, contact sheet, source README, render logs, and plot manifest.\n",
+        "The artifact includes the PDF downloads, an HTML review sheet, contact sheet, source README, "
+        "render logs, and plot manifest.\n",
         encoding="utf-8",
     )
     panels = []
@@ -357,6 +358,28 @@ Executable SHA-256 <code>{binary_sha}</code><br>Chart ZIP SHA-256 <code>{SOURCE_
 ''', encoding="utf-8")
 
 
+def make_pdf_downloads(output, revision):
+    downloads = output / "downloads"
+    downloads.mkdir()
+    plots = [output / "pdf" / f"{plot.name}.pdf" for plot in PLOTS]
+    composite = output / "pdf" / "full-chart.pdf"
+    shutil.copyfile(composite, downloads / "s57-chart-1.pdf")
+
+    pages = [plot for plot in plots if plot != composite]
+    booklet = downloads / "ecdis-chart-1.pdf"
+    execute(["pdfunite", *pages, booklet])
+    if not re.search(rf"^Pages:\s+{len(pages)}\s*$", execute(["pdfinfo", booklet]), flags=re.MULTILINE):
+        raise RuntimeError("The ECDIS Chart 1 booklet is missing pages")
+    if len(execute(["pdfimages", "-list", booklet]).splitlines()) != 2:
+        raise RuntimeError("The ECDIS Chart 1 booklet contains raster images")
+
+    with zipfile.ZipFile(downloads / "chart-1-pdfs.zip", "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        for path in (*plots, output / "manifest.tsv", output / "source-readme.txt"):
+            bundle.write(path, path.relative_to(output))
+        bundle.writestr("provenance.txt", f"Renderer revision: {revision}\n"
+                        f"IHO exchange set: {SOURCE_URL}\nExchange set SHA-256: {SOURCE_SHA256}\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("viewer", type=Path, help="Built chart-experiment2 executable")
@@ -410,6 +433,7 @@ def main():
         raise RuntimeError("The port distance-mark labels overlap or are missing")
     make_contact_sheet(output)
     write_report(output, rows, args.revision, sha256(binary))
+    make_pdf_downloads(output, args.revision)
 
 
 if __name__ == "__main__":
