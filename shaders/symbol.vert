@@ -5,6 +5,7 @@ layout(location = 1) in vec2 size_px;
 layout(location = 2) in vec2 anchor_px;
 layout(location = 3) in vec4 uv_rectangle;
 layout(location = 4) in vec2 rotation_and_max_scale;
+layout(location = 5) in float world_units_per_pixel;
 layout(location = 0) out vec2 texture_coords;
 
 layout(push_constant) uniform View {
@@ -34,5 +35,10 @@ void main() {
         offset = mat2(cosine, sine, -sine, cosine) * offset;
     }
     vec2 chart_position = (position - view.center) * view.world_to_clip;
-    gl_Position = vec4(chart_position + offset * view.pixel_ratio * view.pixel_to_clip, 0.0, 1.0);
+    vec2 offset_to_clip = view.pixel_ratio * view.pixel_to_clip;
+    if (world_units_per_pixel != 0.0) {
+        vec2 world_scale = abs(world_units_per_pixel) * vec2(view.world_to_clip.x, -view.world_to_clip.y);
+        offset_to_clip = world_units_per_pixel < 0.0 ? min(world_scale, offset_to_clip) : world_scale;
+    }
+    gl_Position = vec4(chart_position + offset * offset_to_clip, 0.0, 1.0);
 }

@@ -20,13 +20,13 @@ namespace fs = std::filesystem;
 namespace chart {
 namespace {
 
-constexpr std::array<char, 8> magic{'C', 'H', 'A', 'R', 'T', '2', '\0', '\2'};
+constexpr std::array<char, 8> magic{'C', 'H', 'A', 'R', 'T', '2', '\0', '\3'};
 using Checksum = std::array<unsigned char, 32>;
 constexpr std::uint64_t max_cache_bytes = 512ULL * 1024 * 1024;
 constexpr std::uint64_t header_bytes = magic.size() + sizeof(ChartBounds) + 3 * sizeof(std::uint64_t);
 static_assert(std::endian::native == std::endian::little);
 static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4);
-static_assert(sizeof(ChartBounds) == 16 && sizeof(ChartVertex) == 12 && sizeof(SymbolInstance) == 48);
+static_assert(sizeof(ChartBounds) == 16 && sizeof(ChartVertex) == 12 && sizeof(SymbolInstance) == 52);
 
 class Digest {
 public:
@@ -130,13 +130,7 @@ std::optional<std::uint64_t> scene_byte_count(const std::array<std::uint64_t, 3>
     return size;
 }
 
-} // namespace
-
-std::string scene_cache_key(const fs::path& cell, std::string_view portrayal_version) {
-    Digest digest;
-    digest.append(magic.data(), magic.size());
-    digest.append(portrayal_version);
-
+void hash_cell(Digest& digest, const fs::path& cell) {
     std::vector<fs::path> records;
     const auto directory = cell.has_parent_path() ? cell.parent_path() : fs::path{"."};
     const auto stem = cell.stem();
@@ -150,6 +144,8 @@ std::string scene_cache_key(const fs::path& cell, std::string_view portrayal_ver
         throw std::runtime_error("cannot locate S-57 base cell " + cell.string());
     }
 
+    const auto record_count = static_cast<std::uint64_t>(records.size());
+    digest.append(&record_count, sizeof(record_count));
     std::array<char, 64 * 1024> buffer{};
     for (const auto& record : records) {
         digest.append(record.filename().string());
@@ -165,6 +161,19 @@ std::string scene_cache_key(const fs::path& cell, std::string_view portrayal_ver
         if (!file.eof() || file.bad() || size != read_bytes) {
             throw std::runtime_error("S-57 record changed or could not be read: " + record.string());
         }
+    }
+}
+
+} // namespace
+
+std::string scene_cache_key(std::span<const fs::path> cells, std::string_view portrayal_version) {
+    Digest digest;
+    digest.append(magic.data(), magic.size());
+    digest.append(portrayal_version);
+    const auto cell_count = static_cast<std::uint64_t>(cells.size());
+    digest.append(&cell_count, sizeof(cell_count));
+    for (const auto& cell : cells) {
+        hash_cell(digest, cell);
     }
     return hex_digest(digest.finish());
 }

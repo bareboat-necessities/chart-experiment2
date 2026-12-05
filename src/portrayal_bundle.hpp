@@ -14,5 +14,7 @@ inline std::string chart1_glyph_name(char code, bool magenta) {
 
 std::unordered_map<std::string, std::string> load_catalogue_rules(
     const std::filesystem::path& path);
+std::unordered_map<std::string, std::string> load_catalogue_chart1_patterns(
+    const std::filesystem::path& path);
 
 } // namespace chart

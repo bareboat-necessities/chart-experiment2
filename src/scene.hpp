@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,11 +26,20 @@ struct ChartBounds {
     float max_y{};
 };
 
+struct EncMotif {
+    std::string glyph;
+    float metres_per_mm;
+    float rotation_degrees;
+    std::optional<ChartBounds> clip;
+};
+
 struct EncPoint {
     float x;
     float y;
     std::string acronym;
     std::vector<std::pair<std::string, std::string>> attributes;
+    std::optional<EncMotif> motif{};
+    float world_units_per_pixel{};
 };
 
 struct Sounding {
@@ -37,6 +47,7 @@ struct Sounding {
     float y;
     float depth;
     float max_scale{};     // SCAMIN denominator; zero when unbounded.
+    float world_units_per_pixel{};
 };
 
 struct EncScene {
@@ -60,6 +71,8 @@ struct SymbolInstance {
     float v1;
     float rotation{};      // Clockwise from upright in screen coordinates, in radians.
     float max_scale{};     // SCAMIN denominator; zero when unbounded.
+    // Positive scales in chart units, zero fixes pixel size, negative shrinks only when zoomed out.
+    float world_units_per_pixel{};
 };
 
 struct AtlasImage {

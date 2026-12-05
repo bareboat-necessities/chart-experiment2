@@ -1,6 +1,6 @@
 # Chart Experiment 2
 
-A C++20 Vulkan viewer for S-57 Electronic Navigational Charts on Debian 13 Trixie. The default view is the IHO ECDIS Chart 1 overview. Open any of its 13 detail panels, download a NOAA ENC by cell ID, or load an S-57 exchange set from disk.
+A C++20 Vulkan viewer for S-57 Electronic Navigational Charts on Debian 13 Trixie. The default view opens the full S-57 ECDIS Chart 1, with all 14 cells in their chart positions. Open one cell on its own, download a NOAA ENC by cell ID, or load an S-57 exchange set from disk.
 
 NOAA’s [U.S. Chart No. 1](https://nauticalcharts.noaa.gov/publications/us-chart-1.html) is a reference publication. The default vector test chart comes from Australia’s [ECDIS Chart 1 Edition 4.0.3 submission to the IHO ENC Working Group](https://iho.int/en/encwg5-2020-0), item ENCWG5-4.2C. For U.S. geographic coverage, select a cell from the [NOAA ENC catalog](https://www.charts.noaa.gov/ENCs/ENCsIndv.shtml).
 
@@ -11,7 +11,7 @@ Use the same dependencies on amd64 PCs and 64-bit Raspberry Pi 4 or 5 desktops. 
 ```sh
 sudo apt install build-essential ca-certificates cmake fonts-dejavu-mono ninja-build pkg-config glslang-tools \
   libarchive-dev libcurl4-openssl-dev libgdal-dev libgeos-dev liblua5.4-dev \
-  librsvg2-dev libsdl2-dev libssl-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools
+  librsvg2-dev libsdl2-dev libssl-dev libvulkan-dev libxml2-dev mesa-vulkan-drivers vulkan-tools
 
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
@@ -23,7 +23,9 @@ cmake --build build
 ## Open a chart
 
 ```sh
-./build/chart-experiment2 --list-panels          # All 14 IHO Chart 1 cells
+./build/chart-experiment2 --chart1              # Full S-57 ECDIS Chart 1, also the default
+./build/chart-experiment2 --list-panels         # All 14 IHO Chart 1 cells
+./build/chart-experiment2 --panel AA4C1XMS      # Overview cell by itself
 ./build/chart-experiment2 --panel AA5C1QO2      # Buoy and beacon topmarks
 ./build/chart-experiment2 --cell US1GLBCF       # NOAA overview, usage band 1
 ./build/chart-experiment2 --cell US5NYCBG       # New York Lower Bay
@@ -35,7 +37,9 @@ cmake --build build
 
 Drag with the left mouse button or use the arrow keys to pan. Zoom with the wheel or `+` and `-`, reset with `Home`, and close with `Esc`.
 
-Keep a local `.000` beside its numbered updates `.001`, `.002`, and so on. GDAL applies the updates during preprocessing. A ZIP passed with `--enc` or `--url` should contain one base cell. Use `--refresh` to look for a new edition or updates to a downloaded cell.
+Run `scripts/capture-chart1.sh build/chart-experiment2 output-directory` to capture the whole chart and three detail panels as PNGs. The capture script uses ImageMagick, xdotool and Xvfb with xauth.
+
+Keep a local `.000` beside its numbered updates `.001`, `.002`, and so on. GDAL applies the updates during preprocessing. Use `--chart1-archive path/to/Chart1.zip` for a local copy of the complete S-57 Chart 1 set. A ZIP passed with `--enc` or `--url` should contain one base cell. Use `--refresh` to check for new editions or updates to a downloaded cell.
 
 ### ECDIS Chart 1 panels
 
@@ -59,15 +63,16 @@ Keep a local `.000` beside its numbered updates `.001`, `.002`, and so on. GDAL 
 ## Preprocessing and rendering
 
 1. Download the selected exchange set over HTTPS. A local source works with the same ingestion pipeline.
-2. Project the S-57 geometry into local coordinates, triangulate polygons with GEOS, and batch line segments. Depth areas, land, coastlines, depth contours, and chart features use DAY palette values.
+2. Project the S-57 geometry into local coordinates, triangulate polygons with GEOS, and batch line segments. For the full chart, put the overview and all detail cells in the same projection and clip overview features where a detail cell takes precedence.
 3. Download the IHO’s signed [S-101 Edition 2.1.0 Portrayal Catalogue](https://registry.iho.int/productspec/view.do?idx=234). Check the archive’s pinned SHA-256 and rasterize all 725 official SVGs into one RGBA texture atlas with librsvg. The atlas preserves the symbol dimensions and placement origins. `--catalogue FILE` accepts a local copy of the same archive.
 4. Map supported S-57 point objects and attributes using the IHO [S-65 Annex B conversion guidance](https://iho.int/uploads/user/pubs/standards/s-65/S-65%20Annex%20B_Ed%202.1.0_FINAL.pdf). Run the corresponding S-101 Lua portrayal rules during preprocessing and resolve their symbol placements, with catalogue glyphs for depth soundings. Chart 1 point records with explicit symbol instructions resolve against the S-101 atlas. Chart 1 text labels use pre-rendered glyphs in the same atlas.
-5. Cache GPU-ready triangle vertices, line vertices, and symbol instances. The scene key includes the content of the base cell, every available update, and the portrayal version. A warm launch loads those buffers and the atlas from disk. The renderer uploads them once, draws in up to three batches, and presents frames on demand.
+5. Draw Chart 1's weighted strokes and colour fills using the matching S-101 catalogue definitions for complex lines and repeated area patterns. The depth panel also shows the catalogue's data-quality patterns and swept-depth marks. Pattern symbols are instances in the same GPU atlas.
+6. Cache GPU-ready triangle vertices, line vertices, and symbol instances. The scene key includes the bytes from all selected cells and their available updates, the chart-processing code, and the atlas checksum. A warm launch loads the compiled buffers and the atlas from disk. The renderer uploads them once, draws in up to three batches, and presents frames on demand.
 
 Sources, the atlas, and compiled scenes live under `$XDG_CACHE_HOME/chart-experiment2`, or `~/.cache/chart-experiment2` if the variable is unset. Use `--cache-dir DIR` to move them. After the first run, `--offline` reuses local assets, and `--prepare-only` works without a desktop session. The chart and portrayal assets are downloaded from their publishers at run time.
 
 ## Portrayal coverage
 
-This viewer provides an experimental portrayal of S-57 geometry with S-101 point symbols. Full S-101 conversion and ECDIS conformance are outside the implemented scope. Area and line styling uses a subset of the day palette and simplified strokes. The preprocessing log reports unsupported point objects and missing symbol IDs. Use approved systems for navigation.
+This viewer provides an experimental DAY portrayal using S-101 symbols. General S-57 areas and lines use a subset of the DAY palette and simplified strokes. Sectored lights use local flares. The preprocessing log reports unsupported point objects and missing symbol IDs. Use approved systems for navigation.
 
 The GitHub Actions workflow builds on Debian Trixie amd64 and arm64. It checks the downloads, offline cache reuse, SPIR-V, and Vulkan presentation under Mesa Lavapipe. Run the same smoke test locally with `bash tests/smoke.sh build/chart-experiment2` after installing `xvfb`, `xauth` and `vulkan-validationlayers`.

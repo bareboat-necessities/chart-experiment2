@@ -1,0 +1,131 @@
+#include "chart1_patterns.hpp"
+
+#include "portrayal_bundle.hpp"
+
+#include <libxml/parser.h>
+#include <libxml/tree.h>
+
+#include <charconv>
+#include <cmath>
+#include <memory>
+#include <stdexcept>
+#include <string_view>
+
+namespace chart {
+namespace {
+
+using Document = std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)>;
+
+bool named(const xmlNode* element, std::string_view name) {
+    return element && element->type == XML_ELEMENT_NODE &&
+           name == reinterpret_cast<const char*>(element->name);
+}
+
+const xmlNode* child(const xmlNode* element, std::string_view name) {
+    for (auto* node = element ? element->children : nullptr; node; node = node->next) {
+        if (named(node, name)) {
+            return node;
+        }
+    }
+    return nullptr;
+}
+
+std::string consume(xmlChar* value) {
+    const std::unique_ptr<xmlChar, xmlFreeFunc> holder(value, xmlFree);
+    return holder ? reinterpret_cast<const char*>(holder.get()) : "";
+}
+
+std::string content(const xmlNode* element) {
+    return element ? consume(xmlNodeGetContent(element)) : "";
+}
+
+std::string attribute(const xmlNode* element, const char* name) {
+    return element ? consume(xmlGetProp(element, reinterpret_cast<const xmlChar*>(name))) : "";
+}
+
+double numeric(std::string_view value, double minimum = 0.0) {
+    const auto index = value.find_first_not_of(" \r\n\t");
+    if (index == std::string_view::npos) {
+        return 0.0;
+    }
+    value = value.substr(index, value.find_last_not_of(" \r\n\t") - index + 1);
+    double result{};
+    const auto* end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, result);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(result) ||
+        result < minimum || result > 1000) {
+        throw std::runtime_error("Invalid IHO Chart 1 portrayal dimension");
+    }
+    return result;
+}
+
+Chart1Stroke read_stroke(const xmlNode* element) {
+    Chart1Stroke stroke;
+    stroke.interval = numeric(content(child(element, "intervalLength")));
+    stroke.offset = numeric(attribute(element, "offset"), -1000);
+    const auto* pen = child(element, "pen");
+    stroke.color = content(child(pen, "color"));
+    stroke.width = numeric(attribute(pen, "width"));
+    for (auto* node = element->children; node; node = node->next) {
+        if (named(node, "dash")) {
+            stroke.dashes.push_back({numeric(content(child(node, "start"))),
+                                     numeric(content(child(node, "length")))});
+        } else if (named(node, "symbol")) {
+            if (!stroke.glyph.empty()) {
+                throw std::runtime_error("Unexpected multiple glyphs in a Chart 1 line stroke");
+            }
+            stroke.glyph = attribute(node, "reference");
+            stroke.glyph_position = numeric(content(child(node, "position")));
+        }
+    }
+    if (!stroke.glyph.empty() && stroke.interval <= 0.0) {
+        throw std::runtime_error("IHO Chart 1 line glyph has no repeat interval");
+    }
+    return stroke;
+}
+
+} // namespace
+
+Chart1Patterns read_chart1_patterns(const std::filesystem::path& catalogue) {
+    Chart1Patterns result;
+    const auto entries = load_catalogue_chart1_patterns(catalogue);
+    for (const auto& [name, xml] : entries) {
+        const Document document(xmlReadMemory(xml.data(), static_cast<int>(xml.size()), name.c_str(),
+                                              nullptr, XML_PARSE_NONET), xmlFreeDoc);
+        if (!document) {
+            throw std::runtime_error("Cannot parse IHO Chart 1 portrayal definition " + name);
+        }
+        const auto* root = xmlDocGetRootElement(document.get());
+        if (named(root, "lineStyle")) {
+            result.lines.emplace(name, std::vector{read_stroke(root)});
+        } else if (named(root, "compositeLineStyle")) {
+            std::vector<Chart1Stroke> strokes;
+            for (auto* node = root->children; node; node = node->next) {
+                if (named(node, "lineStyle")) {
+                    strokes.push_back(read_stroke(node));
+                }
+            }
+            if (strokes.empty()) {
+                throw std::runtime_error("Empty composite IHO Chart 1 line style " + name);
+            }
+            result.lines.emplace(name, std::move(strokes));
+        } else if (named(root, "symbolFill")) {
+            const auto* v1 = child(root, "v1");
+            const auto* v2 = child(root, "v2");
+            Chart1Fill fill{attribute(child(root, "symbol"), "reference"),
+                            numeric(content(child(v1, "x"))),
+                            numeric(content(child(v2, "y"))),
+                            numeric(content(child(v2, "x")), -1000)};
+            if (fill.glyph.empty() || fill.repeat_x <= 0 || fill.repeat_y <= 0 ||
+                numeric(content(child(v1, "y"))) != 0) {
+                throw std::runtime_error("Unsupported IHO Chart 1 fill layout " + name);
+            }
+            result.fills.emplace(name, std::move(fill));
+        } else {
+            throw std::runtime_error("Unexpected IHO Chart 1 portrayal definition " + name);
+        }
+    }
+    return result;
+}
+
+} // namespace chart

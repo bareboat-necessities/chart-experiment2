@@ -787,6 +787,7 @@ private:
             VkVertexInputAttributeDescription{2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(SymbolInstance, anchor_x)},
             VkVertexInputAttributeDescription{3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(SymbolInstance, u0)},
             VkVertexInputAttributeDescription{4, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(SymbolInstance, rotation)},
+            VkVertexInputAttributeDescription{5, 0, VK_FORMAT_R32_SFLOAT, offsetof(SymbolInstance, world_units_per_pixel)},
         };
         auto vertices = vk_struct<VkPipelineVertexInputStateCreateInfo>(
             VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);

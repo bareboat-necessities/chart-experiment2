@@ -543,4 +543,27 @@ std::unordered_map<std::string, std::string> load_catalogue_rules(const std::fil
     return rules;
 }
 
+std::unordered_map<std::string, std::string> load_catalogue_chart1_patterns(
+    const std::filesystem::path& path) {
+    constexpr std::array<std::string_view, 17> files{
+        "LineStyles/CHCRDEL1.xml", "LineStyles/CHCRID01.xml", "LineStyles/CHRVDEL2.xml",
+        "LineStyles/CHRVID02.xml", "LineStyles/INDHLT02.xml", "LineStyles/NONHODAT.xml",
+        "LineStyles/QUESMRK1.xml", "LineStyles/SCLBDY51.xml",
+        "AreaFills/DIAMOND1.xml", "AreaFills/OVERSC01.xml", "AreaFills/DQUALA11.xml",
+        "AreaFills/DQUALA21.xml", "AreaFills/DQUALB01.xml", "AreaFills/DQUALC01.xml",
+        "AreaFills/DQUALD01.xml", "AreaFills/DQUALU01.xml", "AreaFills/NODATA03.xml"};
+    const auto entries = read_catalogue(verified_archive(path), [&files](std::string_view name) {
+        return name.starts_with(catalogue_prefix) &&
+               std::ranges::find(files, name.substr(catalogue_prefix.size())) != files.end();
+    });
+    if (entries.size() != files.size()) {
+        throw std::runtime_error("IHO catalogue lacks the complete Chart 1 line and fill definitions");
+    }
+    Entries result;
+    for (const auto& [name, contents] : entries) {
+        result.emplace(std::filesystem::path(name).stem().string(), contents);
+    }
+    return result;
+}
+
 } // namespace chart

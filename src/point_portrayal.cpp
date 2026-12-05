@@ -45,12 +45,14 @@ constexpr std::pair<std::string_view, const char*> feature_codes[]{
     {"PILPNT", "Pile"}, {"PRCARE", "PrecautionaryArea"}, {"PRDARE", "ProductionStorageArea"},
     {"PYLONS", "PylonBridgeSupport"}, {"RADRFL", "RadarReflector"}, {"RADSTA", "RadarStation"},
     {"RAPIDS", "Rapids"}, {"RDOCAL", "RadioCallingInPoint"}, {"RDOSTA", "RadioStation"},
+    {"RCTLPT", "RecommendedTrafficLanePart"},
     {"RETRFL", "Retroreflector"}, {"RSCSTA", "RescueStation"}, {"RTPBCN", "RadarTransponderBeacon"},
     {"SBDARE", "SeabedArea"}, {"SEAARE", "SeaAreaNamedWaterArea"}, {"SILTNK", "SiloTank"},
     {"SISTAT", "SignalStationTraffic"}, {"SISTAW", "SignalStationWarning"},
     {"SLCONS", "ShorelineConstruction"}, {"SLOGRD", "SlopingGround"},
     {"SMCFAC", "SmallCraftFacility"}, {"SNDWAV", "Sandwave"}, {"SPLARE", "SeaplaneLandingArea"},
-    {"SPRING", "Spring"}, {"TS_FEB", "TidalStreamFloodEbb"}, {"TS_PAD", "TidalStreamPanelData"},
+    {"SPRING", "Spring"}, {"SWPARE", "HighConfidenceDepthArea"},
+    {"TS_FEB", "TidalStreamFloodEbb"}, {"TS_PAD", "TidalStreamPanelData"},
     {"UWTROC", "UnderwaterAwashRock"}, {"VEGATN", "Vegetation"}, {"WATFAL", "Waterfall"},
     {"WATTUR", "WaterTurbulence"}, {"WEDKLP", "WeedKelp"}, {"WRECKS", "Wreck"},
 };
@@ -106,6 +108,7 @@ sqParams = {'SpatialAssociation', 'theQualityInformation', 'SpatialQuality'}
 unpack = table.unpack
 EqMetaMethodGuarantee = false
 EncodeDEFString = function(text) return text end
+Debug = {StartPerformance = function() end, StopPerformance = function() end}
 
 local emptyIterator = function() return nil end
 local emptyAssociation = {GetInformationAssociation = emptyIterator}
@@ -131,7 +134,8 @@ function ChartViewerRun(rule, feature, context)
         DrawingInstructions = output,
         AddInstructions = function(_, value) output[#output + 1] = value end,
         AddTextInstruction = function(_, text)
-            if feature.Code == 'SeabedArea' and text and #text > 0 then
+            if (feature.Code == 'SeabedArea' or feature.Code == 'HighConfidenceDepthArea')
+                and text and #text > 0 then
                 output[#output + 1] = {text}
             end
         end,
@@ -262,6 +266,11 @@ const char* feature_code(const EncPoint& point) {
     if (point.acronym == "TOPMAR") {
         return "Daymark";
     }
+    if (point.acronym == "RESARE") {
+        const auto categories = integer_list(get(point, "CATREA"));
+        // S-65 Annex B assigns dredging areas to offshore production instead.
+        return std::ranges::find(categories, 21) == categories.end() ? "RestrictedArea" : nullptr;
+    }
     const auto match = std::ranges::find(feature_codes, point.acronym,
                                          &std::pair<std::string_view, const char*>::first);
     return match == std::ranges::end(feature_codes) ? nullptr : match->second;
@@ -333,7 +342,8 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, int
     const auto feature = lua_absindex(state, -1);
     lua_pushstring(state, rule);
     lua_setfield(state, feature, "Code");
-    set_number(state, feature, "PrimitiveType", 1);
+    const bool source_area = point.acronym == "RESARE" || point.acronym == "SWPARE";
+    set_number(state, feature, "PrimitiveType", source_area ? 3 : 1);
 
     // Some mandatory list fields may be empty after an S-57 unknown attribute value.
     for (const char* name : {"colour", "status", "signalGeneration", "featureName",
@@ -380,6 +390,12 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, int
         const auto category = number<int>(get(point, "CATCTR"));
         set_list(state, feature, "categoryOfLandmark", {category == 1 ? 22 : 23});
         set_number(state, feature, "visualProminence", 2);
+    }
+    if (point.acronym == "RESARE") {
+        auto categories = integer_list(get(point, "CATREA"));
+        std::ranges::replace(categories, 26, 32);
+        set_list(state, feature, "categoryOfRestrictedArea", categories);
+        set_list(state, feature, "restriction", integer_list(get(point, "RESTRN")));
     }
     if (point.acronym == "MORFAC") {
         const auto category = number<int>(get(point, "CATMOR"));
@@ -572,6 +588,7 @@ struct Placement {
     float rotation_degrees{};
     float max_scale{};
     float scale{1.0F};
+    float world_units_per_pixel{};
 };
 
 void instructions(std::string_view list, Placement& placement, auto emit) {
@@ -631,8 +648,47 @@ struct SymbolOutput {
             world_x, world_y, entry.width * placement.scale, entry.height * placement.scale,
             entry.anchor_x * placement.scale - (cos_angle * dx + sin_angle * dy),
             entry.anchor_y * placement.scale - (cos_angle * dy - sin_angle * dx),
-            entry.u0, entry.v0, entry.u1, entry.v1, angle, placement.max_scale});
+            entry.u0, entry.v0, entry.u1, entry.v1, angle, placement.max_scale,
+            placement.world_units_per_pixel});
         return true;
+    }
+
+    void emit_motif(const EncPoint& point) {
+        const auto& motif = *point.motif;
+        const int priority = motif.clip ? 1 : 13;
+        if (!emit(motif.glyph, point.x, point.y,
+                  {.priority = priority, .rotation_degrees = motif.rotation_degrees})) {
+            return;
+        }
+        auto& layer = layers[static_cast<std::size_t>(priority)];
+        auto& instance = layer.back();
+        instance.world_units_per_pixel = motif.metres_per_mm / portrayal_pixels_per_mm;
+        if (!motif.clip) {
+            return;
+        }
+
+        const auto& bounds = *motif.clip;
+        const auto scale = instance.world_units_per_pixel;
+        const auto left = std::max(0.0F, (bounds.min_x - point.x) / scale + instance.anchor_x);
+        const auto right = std::min(instance.width, (bounds.max_x - point.x) / scale + instance.anchor_x);
+        const auto top = std::max(0.0F, (point.y - bounds.max_y) / scale + instance.anchor_y);
+        const auto bottom = std::min(instance.height, (point.y - bounds.min_y) / scale + instance.anchor_y);
+        if (right <= left || bottom <= top) {
+            layer.pop_back();
+            return;
+        }
+        const auto width = instance.width;
+        const auto height = instance.height;
+        const auto u0 = instance.u0;
+        const auto v0 = instance.v0;
+        instance.u0 = std::lerp(u0, instance.u1, left / width);
+        instance.u1 = std::lerp(u0, instance.u1, right / width);
+        instance.v0 = std::lerp(v0, instance.v1, top / height);
+        instance.v1 = std::lerp(v0, instance.v1, bottom / height);
+        instance.width = right - left;
+        instance.height = bottom - top;
+        instance.anchor_x -= left;
+        instance.anchor_y -= top;
     }
 };
 
@@ -674,7 +730,8 @@ bool label(SymbolOutput& output, const EncPoint& point, const Chart1PointInstruc
                 name = chart1_glyph_name(ascii, false);
             }
             drawn |= output.emit(name, point.x, point.y, {.priority = 30, .x = left,
-                .y = top, .max_scale = max_scale, .scale = scale});
+                .y = top, .max_scale = max_scale, .scale = scale,
+                .world_units_per_pixel = point.world_units_per_pixel});
         }
         left += advance;
     }
@@ -687,7 +744,8 @@ void chart1_symbols(SymbolOutput& output, const EncPoint& point, float max_scale
         if (!command.symbol.empty()) {
             drawn |= output.emit(command.symbol, point.x, point.y,
                                  {.priority = 24, .x = command.offset_x_mm, .y = command.offset_y_mm,
-                                  .rotation_degrees = command.rotation_degrees, .max_scale = max_scale});
+                                  .rotation_degrees = command.rotation_degrees, .max_scale = max_scale,
+                                  .world_units_per_pixel = point.world_units_per_pixel});
         } else if (!command.text.empty()) {
             drawn |= label(output, point, command, max_scale);
         }
@@ -722,16 +780,28 @@ MappingStats portray(const EncScene& scene, const PortrayalAtlas& atlas,
         bool drawn = false;
         rules.sounding(sounding.depth, [&](auto symbol, float offset) {
             drawn |= output.emit(symbol, sounding.x, sounding.y,
-                                 {.priority = 18, .x = offset, .max_scale = sounding.max_scale});
+                                 {.priority = 18, .x = offset, .max_scale = sounding.max_scale,
+                                  .world_units_per_pixel = sounding.world_units_per_pixel});
         });
         output.stats.sounding_labels += drawn ? 1U : 0U;
     }
 
     std::unordered_set<std::string> diagnostic_rules;
     for (const auto& point : scene.points) {
+        if (point.motif) {
+            output.emit_motif(point);
+            continue;
+        }
         const auto max_scale = std::max(0.0F, number<float>(get(point, "SCAMIN")).value_or(0));
         if (point.acronym == "NEWOBJ") {
             chart1_symbols(output, point, max_scale);
+            continue;
+        }
+        if (point.acronym == "T_HMON") {
+            // S-101 leaves harmonic tide data to other products. Keep the S-52
+            // Chart 1 station depiction using its same-named catalogue SVG.
+            output.stats.mapped_points += output.emit("TIDEHT01", point.x, point.y,
+                {.priority = 4, .max_scale = max_scale, .world_units_per_pixel = point.world_units_per_pixel});
             continue;
         }
         const auto* rule = feature_code(point);
@@ -749,7 +819,7 @@ MappingStats portray(const EncScene& scene, const PortrayalAtlas& atlas,
                 topmark = entry->second;
             }
         }
-        Placement placement{.max_scale = max_scale};
+        Placement placement{.max_scale = max_scale, .world_units_per_pixel = point.world_units_per_pixel};
         bool drawn = false;
         const auto emit = [&](std::string_view list) {
             instructions(list, placement, [&](auto symbol, const auto& options) {
@@ -780,7 +850,8 @@ MappingStats portray(const EncScene& scene, const PortrayalAtlas& atlas,
                 std::clog << "S-101 rule " << rule << ": " << error.what() << '\n';
             }
             if (!drawn) {
-                output.emit(missing_symbol, point.x, point.y, {.max_scale = max_scale}, false);
+                output.emit(missing_symbol, point.x, point.y,
+                            {.max_scale = max_scale, .world_units_per_pixel = point.world_units_per_pixel}, false);
             }
         }
         output.stats.mapped_points += drawn ? 1U : 0U;
