@@ -34,7 +34,7 @@ set_target_properties(chart-experiment2 PROPERTIES CXX_EXTENSIONS OFF)
 target_compile_options(chart-experiment2 PRIVATE -Wall -Wextra -Wpedantic)
 file(RELATIVE_PATH INSTALLED_SHADERS "${CMAKE_INSTALL_FULL_BINDIR}"
     "${CMAKE_INSTALL_FULL_DATADIR}/chart-experiment2/shaders")
-set(SCENE_INPUTS src/scene.hpp src/enc.cpp src/chart_projection.hpp src/chart1_scene.cpp
+set(SCENE_INPUTS src/scene.hpp src/enc.cpp src/feature_names.hpp src/chart_projection.hpp src/chart1_scene.cpp
     src/safety_edges.cpp src/safety_edges.hpp src/point_portrayal.cpp
     src/chart1_instructions.cpp src/chart1_instructions.hpp src/chart1_patterns.cpp src/chart1_patterns.hpp
     src/portrayal.cpp src/portrayal.hpp src/portrayal_bundle.hpp

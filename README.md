@@ -150,6 +150,8 @@ Sources, the atlas, and compiled scenes live under `$XDG_CACHE_HOME/chart-experi
 
 The S-57 adapter runs the catalogue's Lua portrayal rules on both Chart 1 and geographic ENCs. It renders the generated symbols, lines, fills, and labels, including light characteristics, railway and runway styles, dikes, tunnels, and radar reference lines. Chart 1 demonstration objects resolve their explicit instructions against the same catalogue. The viewer has partial coverage of the S-101 instruction set and uses the current S-101 artwork for supported features. Use approved systems for navigation.
 
+Geographic charts include encoded island, waterway, anchorage and lighthouse names. The shared layout places names on their source geometry and tries nearby positions around navigation marks and soundings before deferring a crowded name to a closer zoom. It respects the feature's encoded minimum display scale (`SCAMIN`).
+
 The [NOAA U.S. Chart No. 1 coverage audit](docs/noaa-chart-no-1-coverage.md) records the supported examples and outstanding gaps for sections A through U and the IALA appendix.
 
 The GitHub Actions workflow builds on Debian Trixie amd64 and arm64. It checks the downloads, offline cache reuse, vector PDF export, SPIR-V, and Vulkan presentation under Mesa Lavapipe. Run the same smoke test locally with `bash tests/smoke.sh build/chart-experiment2` after installing `poppler-utils`, `python3-gdal`, `xvfb`, `xauth` and `vulkan-validationlayers`. Pass a corrected Chart 1 ZIP as the second argument to test that archive too.

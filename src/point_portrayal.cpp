@@ -1,6 +1,7 @@
 #include "portrayal.hpp"
 
 #include "chart1_instructions.hpp"
+#include "feature_names.hpp"
 #include "portrayal_bundle.hpp"
 #include "portrayal_dates.hpp"
 
@@ -14,8 +15,10 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -1379,8 +1382,18 @@ private:
     std::optional<PlanePoint> geographic_ray_end_;
 };
 
-enum class LabelOrder { demonstration, navigation, sounding, other };
+enum class LabelOrder { demonstration, navigation, sounding, feature_name, berth_name, other };
+constexpr std::size_t sounding_layer = 18;
 constexpr std::size_t text_layer = 30;
+
+bool is_feature_name(LabelOrder order) {
+    return order == LabelOrder::feature_name || order == LabelOrder::berth_name;
+}
+
+LabelOrder feature_name_order(std::string_view feature_class) {
+    return feature_class == "ACHBRT" || feature_class == "BERTHS" ?
+        LabelOrder::berth_name : LabelOrder::feature_name;
+}
 
 struct LightLabelObstacles {
     std::optional<PlanePoint> ray_end;
@@ -1637,6 +1650,40 @@ private:
     std::unordered_map<std::uint64_t, std::vector<const LabelFootprint*>> cells_;
 };
 
+std::optional<PlanePoint> label_offset(LabelFootprint label, const LabelIndex& labels, const LabelIndex& marks) {
+    const auto original = label.pixels;
+    const bool feature_name = is_feature_name(label.order);
+    const auto available = [&] {
+        return !labels.overlaps(label, label.max_scale) &&
+            (!feature_name || !marks.overlaps(label, label.max_scale)) &&
+            (!label.light.flare || !label_intersection(label.pixels, *label.light.flare)) &&
+            !label_crosses_light_ray(label, label.max_scale);
+    };
+    if (available()) return PlanePoint{};
+    if (!label.movable) return std::nullopt;
+
+    const double row = original.max_y - original.min_y + 2 * label_gap;
+    const double right = 12 - original.min_x;
+    const double left = -12 - original.max_x;
+    const double center = -(original.min_x + original.max_x) / 2;
+    const std::array alternatives{
+        PlanePoint{0, -row}, PlanePoint{0, row}, PlanePoint{right, 0}, PlanePoint{left, 0},
+        PlanePoint{right, -row}, PlanePoint{left, -row}, PlanePoint{right, row}, PlanePoint{left, row},
+        PlanePoint{center, -row}, PlanePoint{center, row}, PlanePoint{center, -2 * row}, PlanePoint{center, 2 * row},
+        PlanePoint{0, -2 * row}, PlanePoint{0, 2 * row}, PlanePoint{0, -3 * row}, PlanePoint{0, 3 * row},
+        PlanePoint{right, -2 * row}, PlanePoint{left, -2 * row}, PlanePoint{right, 2 * row}, PlanePoint{left, 2 * row},
+        PlanePoint{right + 18, -row}, PlanePoint{left - 18, -row},
+        PlanePoint{right + 18, row}, PlanePoint{left - 18, row},
+    };
+    for (const auto offset : alternatives) {
+        const auto x = static_cast<float>(offset.x);
+        const auto y = static_cast<float>(offset.y);
+        label.pixels = {original.min_x + x, original.min_y + y, original.max_x + x, original.max_y + y};
+        if (available()) return offset;
+    }
+    return std::nullopt;
+}
+
 void layout_labels(SymbolOutput& output, float compilation_scale, bool chart1) {
     std::ranges::stable_sort(output.labels, [chart1](const auto& a, const auto& b) {
         if (chart1 && a.movable != b.movable) {
@@ -1645,7 +1692,28 @@ void layout_labels(SymbolOutput& output, float compilation_scale, bool chart1) {
         return a.order == b.order ? a.rank < b.rank : a.order < b.order;
     });
     const auto index_scale = std::max(compilation_scale, 1000.0F);
-    LabelIndex index(std::max(4.0F, index_scale * metres_per_display_pixel * 100.0F), chart1);
+    const auto bin_size = std::max(4.0F, index_scale * metres_per_display_pixel * 100.0F);
+    LabelIndex index(bin_size, chart1);
+    LabelIndex marks(bin_size, false);
+    std::vector<LabelFootprint> mark_footprints;
+    if (!chart1 && std::ranges::any_of(output.labels, [](const auto& label) {
+            return is_feature_name(label.order);
+        })) {
+        for (std::size_t layer = 0; layer < text_layer; ++layer) {
+            // Only soundings accepted by the text layout can obstruct names.
+            if (layer == sounding_layer) continue;
+            for (const auto& symbol : output.layers[layer]) {
+                if (symbol.world_units_per_pixel != 0 || symbol.clip_triangle != SymbolClipTriangle{}) continue;
+                LabelFootprint mark{};
+                mark.pixels = rotated_symbol_bounds(symbol);
+                mark.x = symbol.x;
+                mark.y = symbol.y;
+                mark.max_scale = symbol.max_scale > 0 ? std::min(symbol.max_scale, 4 * index_scale) : 4 * index_scale;
+                mark_footprints.push_back(mark);
+            }
+        }
+        for (const auto& mark : mark_footprints) marks.insert(mark);
+    }
     for (auto& label : output.labels) {
         auto& layer = output.layers[label.layer];
         const auto original_scale = label.max_scale;
@@ -1677,18 +1745,43 @@ void layout_labels(SymbolOutput& output, float compilation_scale, bool chart1) {
 
         // Test visibility at successively closer scales while honoring SCAMIN.
         // Accepted ranges are cached in the ordinary Vulkan symbol buffer.
-        const auto near_compilation = index_scale * 2.0F;
+        const auto feature_name = is_feature_name(label.order);
+        const auto near_compilation = index_scale * (feature_name ? 4.0F : 2.0F);
         label.max_scale = original_scale > 0.0F ? std::min(original_scale, near_compilation) : near_compilation;
-        bool placed = !index.overlaps(label, label.max_scale);
-        while (!placed && label.max_scale > 100.0F) {
-            label.max_scale /= 2.0F;
-            placed = !index.overlaps(label, label.max_scale);
+        auto offset = label_offset(label, index, marks);
+        float blocked_scale = label.max_scale;
+        while (!offset && label.max_scale > 100.0F) {
+            blocked_scale = label.max_scale;
+            label.max_scale *= label.movable ? 0.7F : 0.5F;
+            offset = label_offset(label, index, marks);
         }
-        if (placed) {
+        if (offset) {
+            // Find the widest usable scale so a name near a threshold does not
+            // disappear for an entire coarse step of the initial search.
+            for (int step = 0; feature_name && step < 5 && blocked_scale - label.max_scale > 50; ++step) {
+                auto wider = label;
+                wider.max_scale = std::midpoint(label.max_scale, blocked_scale);
+                if (const auto candidate = label_offset(wider, index, marks)) {
+                    label.max_scale = wider.max_scale;
+                    offset = candidate;
+                } else {
+                    blocked_scale = wider.max_scale;
+                }
+            }
+            const auto x = static_cast<float>(offset->x);
+            const auto y = static_cast<float>(offset->y);
+            label.pixels.min_x += x;
+            label.pixels.max_x += x;
+            label.pixels.min_y += y;
+            label.pixels.max_y += y;
+            for (auto i = label.first; i < label.last; ++i) {
+                layer[i].anchor_x -= x;
+                layer[i].anchor_y -= y;
+            }
             index.insert(label);
         }
         for (auto i = label.first; i < label.last; ++i) {
-            layer[i].max_scale = placed ? label.max_scale : -1.0F;
+            layer[i].max_scale = offset ? label.max_scale : -1.0F;
         }
     }
     for (auto& layer : output.layers) {
@@ -1745,7 +1838,7 @@ SectorGroups sector_groups(std::span<const EncPoint> points) {
         if (members.size() < 2) return true;
         // Keep feature-level properties on the source feature when a combined
         // portrayal could change their meaning or when display lifetimes differ.
-        constexpr std::array attributes{"CATLIT", "HEIGHT", "VERDAT", "STATUS", "OBJNAM", "EXCLIT", "MLTYLT",
+        constexpr std::array attributes{"CATLIT", "HEIGHT", "VERDAT", "STATUS", "OBJNAM", "NOBJNM", "EXCLIT", "MLTYLT",
             "SCAMIN", "SCAMAX", "DATSTA", "DATEND", "PERSTA", "PEREND", "MARSYS"};
         const auto& first = *members.front();
         return std::ranges::any_of(members, [&](const EncPoint* member) {
@@ -1948,8 +2041,10 @@ void chart1_symbols(SymbolOutput& output, Rules& rules, const EncPoint& point, f
     }
     // One source feature can supply a stack of labels such as a bridge's open
     // and closed clearances. Keep these rows together during decluttering.
-    const auto order = chart1 ? LabelOrder::demonstration : LabelOrder::other;
-    output.label_footprint(text_layer, first, order, 0.0F, false);
+    const bool feature_name = !chart1 && !get(point, "ENC_PLACE_NAME").empty();
+    const auto order = chart1 ? LabelOrder::demonstration :
+        feature_name ? feature_name_order(get(point, "ENC_PLACE_CLASS")) : LabelOrder::other;
+    output.label_footprint(text_layer, first, order, 0.0F, feature_name);
     output.stats.mapped_points += drawn ? 1U : 0U;
 }
 
@@ -2051,12 +2146,83 @@ std::vector<std::string> S101GeometryPortrayal::commands(const EncPoint& feature
     return output;
 }
 
+namespace {
+
+struct PointName {
+    std::string text;
+    bool visible{true};
+};
+
+using PointNames = std::unordered_map<const EncPoint*, PointName>;
+
+PointNames point_names(std::span<const EncPoint> points) {
+    PointNames names;
+    std::map<std::pair<std::uint64_t, std::string_view>, const EncPoint*> colocated_names;
+    constexpr std::array geographic{
+        "ACHARE"sv, "ACHBRT"sv, "BERTHS"sv, "BRIDGE"sv, "BUAARE"sv, "LNDARE"sv, "LNDRGN"sv, "SEAARE"sv,
+    };
+    const auto visibility = [](const EncPoint& point) {
+        const auto scale = number<float>(get(point, "SCAMIN")).value_or(0.0F);
+        return std::pair(scale > 0.0F ? scale : std::numeric_limits<float>::infinity(),
+                         point.acronym != "LIGHTS");
+    };
+    for (const auto& point : points) {
+        if (point.motif || number<int>(get(point, "PRIM")).value_or(1) != 1) continue;
+        const auto area_name = get(point, "ENC_PLACE_NAME");
+        const bool light = point.acronym == "LIGHTS";
+        const bool landmark = point.acronym == "LNDMRK";
+        const bool beacon = point.acronym.starts_with("BCN");
+        bool light_building = false;
+        if (point.acronym == "BUISGL") {
+            // S-57 FUNCTN=33 identifies a building that serves as a light structure.
+            const auto functions = integer_list(get(point, "FUNCTN"));
+            light_building = std::ranges::find(functions, 33) != functions.end();
+        }
+        const bool light_site = light || landmark || beacon || light_building;
+        if (area_name.empty() && !light_site && std::ranges::find(geographic, point.acronym) == geographic.end()) {
+            continue;
+        }
+        auto name = area_name.empty() ? encoded_feature_name(get(point, "OBJNAM"), get(point, "NOBJNM")) :
+                                       std::string(area_name);
+        if (name.empty()) continue;
+        const auto item = names.emplace(&point, PointName{std::move(name)}).first;
+        // Coincident named records may describe the same navigation aid or area.
+        // Keep the widest encoded visibility, preferring a structure to its light on a tie.
+        const auto [other, inserted] = colocated_names.try_emplace(
+            std::pair(position_key(point), std::string_view{item->second.text}), &point);
+        if (inserted) continue;
+        if (visibility(point) > visibility(*other->second)) {
+            names.at(other->second).visible = false;
+            other->second = &point;
+        } else {
+            item->second.visible = false;
+        }
+    }
+    return names;
+}
+
+} // namespace
+
 MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
                      std::vector<SymbolInstance>& symbols, const PortrayalSettings& settings, bool chart1) {
     Rules rules(atlas.catalogue, settings);
     SymbolOutput output{atlas, {}, {}, {}};
     const TopmarkAssociations topmarks(scene.points);
     const auto light_sectors = sector_groups(scene.points);
+    const auto names = chart1 ? PointNames{} : point_names(scene.points);
+    const auto emit_name = [&](const EncPoint& point, float max_scale, PointNames::const_iterator named_point) {
+        if (named_point == names.end() || !named_point->second.visible) return false;
+        const auto first = output.layers[text_layer].size();
+        Chart1PointInstruction command{};
+        command.text = named_point->second.text;
+        command.offset_x_mm = 3.51F;
+        command.offset_y_mm = 3.51F;
+        command.horizontal_justification = 3;
+        command.vertical_justification = 2;
+        const bool drawn = label(output, point, command, max_scale);
+        output.label_footprint(text_layer, first, feature_name_order(point.acronym), -24.0F, true);
+        return drawn;
+    };
     std::unordered_map<std::uint64_t, LightLocation> light_locations;
     for (const auto& point : scene.points) {
         if (point.acronym == "LIGHTS") {
@@ -2065,7 +2231,6 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
     }
 
     for (const auto& sounding : scene.soundings) {
-        constexpr std::size_t sounding_layer = 18;
         const auto first = output.layers[sounding_layer].size();
         bool drawn = false;
         rules.sounding(sounding, [&](auto symbol, float offset) {
@@ -2091,7 +2256,9 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
             continue;
         }
         const auto max_scale = std::max(0.0F, number<float>(get(point, "SCAMIN")).value_or(0));
+        const auto named_point = names.find(&point);
         if (point.acronym == "NEWOBJ") {
+            if (named_point != names.end() && !named_point->second.visible) continue;
             chart1_symbols(output, rules, point, max_scale, chart1);
             continue;
         }
@@ -2104,6 +2271,7 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
         }
         const auto* rule = feature_code(point);
         if (!rule) {
+            output.stats.mapped_points += emit_name(point, max_scale, named_point);
             ++output.stats.unsupported_points;
             continue;
         }
@@ -2116,7 +2284,10 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
         if (light) {
             const auto group = light_sectors.find(get(point, "PORTRAYAL_SECTOR_GROUP"));
             if (group != light_sectors.end() && std::ranges::find(group->second, &point) != group->second.end()) {
-                if (group->second.front() != &point) continue;
+                if (group->second.front() != &point) {
+                    emit_name(point, max_scale, named_point);
+                    continue;
+                }
                 additional_sectors = std::span(group->second).subspan(1);
             }
         }
@@ -2127,6 +2298,7 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
         Placement placement{.max_scale = max_scale, .world_units_per_pixel = point.world_units_per_pixel};
         bool symbol_drawn = false;
         bool label_drawn = false;
+        bool name_drawn = false;
         std::string signal_caption;
         if (settings.paper_annotations) {
             if (point.acronym == "FOGSIG") signal_caption = paper_fog_caption(point);
@@ -2146,9 +2318,21 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
         };
         const auto text = [&](std::string_view content, int priority, bool light_description) {
             if (!signal_caption.empty() && point.acronym == "FOGSIG" && content == "(man)") return;
+            std::string rendered_name;
+            bool feature_name = false;
+            if (!light_description && named_point != names.end()) {
+                rendered_name = encoded_feature_name(content);
+                const auto& name = named_point->second.text;
+                const bool berth = point.acronym == "ACHBRT" || point.acronym == "BERTHS";
+                const auto prefix = berth ? "Nr "sv : point.acronym.starts_with("BCN") ? "bn "sv : ""sv;
+                feature_name = rendered_name == name ||
+                    (!prefix.empty() && rendered_name.starts_with(prefix) &&
+                     std::string_view(rendered_name).substr(prefix.size()) == name);
+                if (feature_name && (!named_point->second.visible || name_drawn)) return;
+            }
             const auto first = output.layers[text_layer].size();
             Chart1PointInstruction command{};
-            command.text = content;
+            command.text = feature_name ? std::string_view(rendered_name) : content;
             command.offset_x_mm = placement.x;
             auto vertical_offset = placement.text_vertical_offset;
             if (light_description && !chart1 && vertical_offset != 0.0F) {
@@ -2165,13 +2349,18 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
             command.vertical_justification = placement.text_vertical;
             command.text_body_mm = placement.font_mm;
             command.magenta = placement.magenta_text;
-            const auto order = light ? LabelOrder::navigation : LabelOrder::other;
-            const bool drawn = label(output, point, command, placement.max_scale);
-            label_drawn |= drawn;
+            const auto order = feature_name ? feature_name_order(point.acronym) :
+                               light ? LabelOrder::navigation : LabelOrder::other;
+            const bool drawn = label(output, point, command, feature_name ? max_scale : placement.max_scale);
+            if (feature_name) {
+                name_drawn |= drawn;
+            } else {
+                label_drawn |= drawn;
+            }
             const auto obstacles = light_description ? LightLabelObstacles{geometry.geographic_ray_end(),
                                                                             directional_flare}
                                                      : LightLabelObstacles{};
-            const bool movable = light_description || (chart1 && point.acronym == "DISMAR");
+            const bool movable = feature_name || light_description || (chart1 && point.acronym == "DISMAR");
             output.label_footprint(text_layer, first, order, -static_cast<float>(priority), movable, obstacles);
             if (location && light_description && drawn) {
                 ++location->descriptions;
@@ -2198,12 +2387,13 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
             if (diagnostic_rules.insert(rule).second) {
                 std::clog << "S-101 rule " << rule << ": " << error.what() << '\n';
             }
-            if (!symbol_drawn && !label_drawn) {
+            if (!symbol_drawn && !label_drawn && !name_drawn) {
                 output.emit(missing_symbol, point.x, point.y,
                             {.max_scale = max_scale, .world_units_per_pixel = point.world_units_per_pixel}, false);
             }
         }
-        if (symbol_drawn || label_drawn || !signal_caption.empty()) {
+        if (!name_drawn) name_drawn = emit_name(point, max_scale, named_point);
+        if (symbol_drawn || label_drawn || name_drawn || !signal_caption.empty()) {
             output.stats.mapped_points += 1 + additional_sectors.size();
         }
         if (!signal_caption.empty()) paper_signals.push_back({&point, max_scale, std::move(signal_caption)});
