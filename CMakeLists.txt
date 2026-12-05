@@ -25,7 +25,7 @@ add_custom_target(chart-shaders DEPENDS ${SHADER_BINARIES})
 add_executable(chart-experiment2
     src/main.cpp src/cache.cpp src/download.cpp src/enc.cpp src/chart1_scene.cpp src/feature_info.cpp src/safety_edges.cpp
     src/portrayal.cpp src/point_portrayal.cpp src/chart1_instructions.cpp src/chart1_patterns.cpp
-    src/palette.cpp src/pdf_export.cpp src/pdf_symbols.cpp src/vulkan_viewer.cpp)
+    src/palette.cpp src/portrayal_dates.cpp src/pdf_export.cpp src/pdf_symbols.cpp src/vulkan_viewer.cpp)
 add_dependencies(chart-experiment2 chart-shaders)
 target_compile_features(chart-experiment2 PRIVATE cxx_std_20)
 set_target_properties(chart-experiment2 PROPERTIES CXX_EXTENSIONS OFF)
@@ -33,8 +33,10 @@ target_compile_options(chart-experiment2 PRIVATE -Wall -Wextra -Wpedantic)
 file(RELATIVE_PATH INSTALLED_SHADERS "${CMAKE_INSTALL_FULL_BINDIR}"
     "${CMAKE_INSTALL_FULL_DATADIR}/chart-experiment2/shaders")
 set(SCENE_INPUTS src/scene.hpp src/enc.cpp src/chart1_scene.cpp src/safety_edges.cpp src/point_portrayal.cpp
-    src/chart1_instructions.cpp src/chart1_patterns.cpp src/chart1_patterns.hpp src/portrayal.cpp
-    src/palette.cpp src/palette.hpp src/feature_info.cpp src/portrayal_settings.hpp)
+    src/chart1_instructions.cpp src/chart1_instructions.hpp src/chart1_patterns.cpp src/chart1_patterns.hpp
+    src/portrayal.cpp src/portrayal.hpp src/portrayal_bundle.hpp
+    src/palette.cpp src/palette.hpp src/feature_info.cpp src/portrayal_settings.hpp
+    src/portrayal_dates.cpp src/portrayal_dates.hpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SCENE_INPUTS})
 foreach(INPUT IN LISTS SCENE_INPUTS)
     file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${INPUT}" INPUT_HASH)
@@ -49,7 +51,7 @@ option(BUILD_TESTING "Build the catalogue geometry regression test" OFF)
 if(BUILD_TESTING)
     add_executable(chart-geometry-test
         tests/geometry_portrayal.cpp src/point_portrayal.cpp src/chart1_instructions.cpp
-        src/portrayal.cpp src/palette.cpp src/download.cpp)
+        src/portrayal.cpp src/portrayal_dates.cpp src/palette.cpp src/download.cpp)
     target_include_directories(chart-geometry-test PRIVATE src)
     target_compile_features(chart-geometry-test PRIVATE cxx_std_20)
     set_target_properties(chart-geometry-test PROPERTIES CXX_EXTENSIONS OFF)

@@ -9,7 +9,7 @@ NOAA’s [U.S. Chart No. 1](https://nauticalcharts.noaa.gov/publications/us-char
 Use the same dependencies on amd64 PCs and 64-bit Raspberry Pi 4 or 5 desktops. The viewer uses Vulkan 1.0 and SDL2 under X11 or Wayland. The open-source Vulkan driver on Raspberry Pi is [Mesa V3DV](https://docs.mesa3d.org/drivers/v3d.html). Run `vulkaninfo --summary` to check which driver the system exposes.
 
 ```sh
-sudo apt install build-essential ca-certificates cmake fonts-dejavu-mono ninja-build pkg-config glslang-tools \
+sudo apt install build-essential ca-certificates cmake fonts-dejavu-core ninja-build pkg-config glslang-tools \
   libarchive-dev libcairo2-dev libcurl4-openssl-dev libgdal-dev libgeos-dev liblua5.4-dev \
   librsvg2-dev libsdl2-dev libssl-dev libvulkan-dev libxml2-dev mesa-vulkan-drivers vulkan-tools
 
@@ -81,6 +81,8 @@ The viewer and exporter accept the same settings. Depths are in metres. When the
 | `--depth-shades 2\|4` and `--shallow-pattern on\|off` | Set the depth palette and shallow-water hatching. |
 | `--contour-labels on\|off` | Toggle ordinary depth-contour labels. Safety-contour labels remain visible. |
 | `--data-quality on\|off` | Show the S-101 bathymetric quality overlay. The Chart 1 H/I panel enables it by default. |
+| `--shallow-water-dangers on\|off` | Show isolated-danger symbols for hazards in shallow water. Chart 1 plot 13 uses this option. |
+| `--date-range YYYY-MM-DD,YYYY-MM-DD` | Display features active during an inclusive calendar range. Chart 1 highlights validity changes in the range. Plot 2 includes August 27, 2014. |
 | `--symbols traditional\|simplified` | Set the aids-to-navigation symbol style. |
 | `--boundaries symbolized\|plain` | Set the boundary style. |
 | `--palette day\|dusk\|night` | Set the S-101 catalogue palette. |
@@ -101,7 +103,18 @@ The [Beetlebug Chart 1 example](https://beetlebug.org/chartplotter/chart1/) fram
 ./build/chart-experiment2 --panel AA5C1WOO --palette dusk --pdf-scale 14000 --pdf colour-test-dusk.pdf
 ```
 
-The IHO also hosts the [2022 Chart 1 correction proposal](https://iho.int/en/encwg7-2022-0), item ENCWG7-5.2. Pass its corrected ZIP to `--chart1-archive` to compare that set.
+The IHO also hosts the [2022 Chart 1 correction proposal](https://iho.int/en/encwg7-2022-0), item ENCWG7-5.2. Pass its corrected ZIP to `--chart1-archive` to inspect that exchange set.
+
+### Render the acceptance plots
+
+```sh
+sudo apt install curl poppler-utils python3-pil
+python3 scripts/render-chart1.py build/chart-experiment2 chart1-review
+```
+
+The script pins the 2022 corrected exchange set. It renders the 14 numbered plots at 1:60,000 for the overview and 1:14,000 for the details. It also exports the full composite and the three palettes of the colour test diagram. Each case has a scalable PDF, a 120 DPI PNG, source settings and a log. The **Render ECDIS Chart 1** workflow publishes those files as an artifact.
+
+For side-by-side review, pass `--reference-dir DIR` with reference PNGs named `plot-01.png` through `plot-14.png`, plus `colour-day.png` and `colour-dusk.png` when available. An optional `references.tsv` can record each image's source and edition. [IHO S-64 §4.9.2](https://iho.int/uploads/user/pubs/standards/s-64/S-64%20Ed%203.0.3_EN_Clean_Final.pdf#page=220) describes comparison to the S-52 Part I §16.2 plots. The publicly archived [2014 S-52 4.0.0 draft](https://web.archive.org/web/20240814204920id_/https://legacy.iho.int/iho_pubs/draft_pubs/PresLib_e4.0.0/Part_I/S-52_PresLib_e4.0.0_Part%20I_Clean_Draft.pdf#page=247) supports historical visual review. Match reference plots by cell and symbol style and account for revised source features and S-101 artwork. The report records the reference and renderer provenance and leaves the visual judgment to the reviewer.
 
 ## Preprocessing and rendering
 

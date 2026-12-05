@@ -12,7 +12,7 @@
 
 namespace chart {
 
-inline constexpr std::string_view portrayal_cache_version = "s101-2.1.0-atlas-v4";
+inline constexpr std::string_view portrayal_cache_version = "s101-2.1.0-atlas-v5";
 inline constexpr std::string_view portrayal_catalogue_url =
     "https://registry.iho.int/cmm/downLoad.do?idx=1138";
 inline constexpr std::string_view portrayal_catalogue_sha256 =
@@ -27,6 +27,7 @@ struct AtlasSymbol {
     float v0;
     float u1;
     float v1;
+    float advance{};
 };
 
 struct PortrayalAtlas {

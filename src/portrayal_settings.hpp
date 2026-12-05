@@ -1,8 +1,14 @@
 #pragma once
 
+#include <chrono>
 #include <optional>
 
 namespace chart {
+
+struct PortrayalDateRange {
+    std::chrono::sys_days first;
+    std::chrono::sys_days last;
+};
 
 struct PortrayalSettings {
     double safety_depth{30.0};
@@ -16,6 +22,8 @@ struct PortrayalSettings {
     bool plain_boundaries{true};
     bool chart_one{};
     std::optional<bool> data_quality;
+    bool shallow_water_dangers{};
+    std::optional<PortrayalDateRange> date_range;
 };
 
 } // namespace chart

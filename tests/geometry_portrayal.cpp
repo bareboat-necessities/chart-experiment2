@@ -1,14 +1,59 @@
+#include "chart1_instructions.hpp"
 #include "portrayal.hpp"
+#include "portrayal_bundle.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <initializer_list>
 #include <iostream>
+#include <numbers>
 #include <stdexcept>
 #include <string_view>
 
 namespace {
 
 enum Primitive { curve = 2, surface = 3 };
+
+void expect_light_and_fog_symbols(const std::filesystem::path& catalogue) {
+    chart::PortrayalAtlas atlas{};
+    atlas.catalogue = catalogue;
+    for (char32_t glyph = U' '; glyph <= U'~'; ++glyph) {
+        atlas.symbols.emplace(chart::chart1_glyph_name(glyph, false),
+                              chart::AtlasSymbol{8, 10, 4, 5, 0, 0, 1, 1, 8});
+    }
+    atlas.symbols.emplace("LIGHTS11", chart::AtlasSymbol{8, 10, 4, 5, 0.1F, 0, 1, 1});
+    atlas.symbols.emplace("LIGHTS13", chart::AtlasSymbol{8, 10, 4, 5, 0.2F, 0, 1, 1});
+    atlas.symbols.emplace("FOGSIG01", chart::AtlasSymbol{8, 10, 4, 5, 0.3F, 0, 1, 1});
+    chart::EncScene scene{};
+    scene.points = {
+        {0, 0, "LIGHTS", {{"COLOUR", "3"}, {"LITCHR", "2"}, {"SIGPER", "3"}}},
+        {0, 0, "LIGHTS", {{"COLOUR", "1"}, {"LITCHR", "2"}, {"SIGPER", "5"}}},
+        {400, 0, "LIGHTS", {{"COLOUR", "1"}, {"LITCHR", "2"}, {"SIGPER", "5"}}},
+        {800, 0, "FOGSIG", {{"CATFOG", "7"}, {"SIGGEN", "5"}}},
+    };
+    chart::PortrayalSettings settings{};
+    settings.chart_one = true;
+    std::vector<chart::SymbolInstance> symbols;
+    const auto stats = chart::portray(scene, atlas, symbols, settings, true);
+    if (stats.rule_errors || stats.missing_symbols || stats.mapped_points != scene.points.size()) {
+        throw std::runtime_error("Light and fog features failed portrayal");
+    }
+    const auto require_symbol = [&](const std::string& name, float x, float degrees) {
+        const auto& expected = atlas.symbols.at(name);
+        const auto radians = degrees * std::numbers::pi_v<float> / 180.0F;
+        const auto matching = [&](const auto& symbol) {
+            return symbol.x == x && symbol.u0 == expected.u0 &&
+                   std::abs(symbol.rotation - radians) < 0.001F;
+        };
+        if (std::ranges::count_if(symbols, matching) != 1) {
+            throw std::runtime_error("Unexpected portrayal for " + name);
+        }
+    };
+    require_symbol("LIGHTS11", 0, 135);
+    require_symbol("LIGHTS13", 0, 45);
+    require_symbol("LIGHTS13", 400, 135);
+    require_symbol("FOGSIG01", 800, 0);
+}
 
 void expect(chart::S101GeometryPortrayal& portrayal, const chart::EncPoint& feature, Primitive primitive,
             std::initializer_list<std::string_view> required,
@@ -37,7 +82,13 @@ int main(int argc, char** argv) try {
     if (argc != 2) {
         throw std::runtime_error("Pass the official S-101 portrayal catalogue ZIP");
     }
+    expect_light_and_fog_symbols(argv[1]);
     chart::S101GeometryPortrayal portrayal(argv[1], chart::PortrayalSettings{});
+    expect(portrayal, {0, 0, "COALNE", {{"QUAPOS", "2"}}}, curve, {"LineInstruction:LOWACC21"});
+    expect(portrayal, {0, 0, "COALNE", {}}, curve, {"SimpleLineStyle:solid,0.32,CSTLN"});
+    expect(portrayal, {0, 0, "PIPOHD", {{"VERCLR", "20"}}}, curve, {"TextInstruction:clr 20.0"});
+    expect(portrayal, {0, 0, "FERYRT", {{"CATFRY", "1"}}}, curve, {"LineInstruction:FERYRT01"});
+    expect(portrayal, {0, 0, "FERYRT", {{"CATFRY", "2"}}}, curve, {"LineInstruction:FERYRT02"});
     expect(portrayal, {0, 0, "RAILWY", {}}, curve, {"SimpleLineStyle:solid,0.64,LANDF"});
     expect(portrayal, {0, 0, "RUNWAY", {}}, curve, {"SimpleLineStyle:solid,0.96,LANDF"});
     expect(portrayal, {0, 0, "RUNWAY", {}}, surface, {"ColorFill:CHBRN"});
@@ -52,6 +103,18 @@ int main(int argc, char** argv) try {
     expect(portrayal, {0, 0, "RADLNE", {{"ORIENT", "270"}}}, curve,
            {"SimpleLineStyle:dash,0.64,TRFCD", "TextInstruction:270 deg"});
     expect(portrayal, {0, 0, "RADRNG", {}}, surface, {"SimpleLineStyle:dash,0.32,TRFCF"});
+    expect(portrayal, {0, 0, "LOCMAG", {}}, curve, {"PointInstruction:LOCMAG01"}, {"TextInstruction:"});
+    expect(portrayal, {0, 0, "LOCMAG", {{"VALLMA", "120"}}}, curve,
+           {"PointInstruction:LOCMAG01", "TextInstruction:(2°)"});
+    expect(portrayal, {0, 0, "RECTRC", {{"ORIENT", "90"}}}, surface,
+           {"SimpleLineStyle:dash,0.32,CHGRD", "PointInstruction:RECDEF51"}, {"TextInstruction:"});
+    chart::PortrayalSettings symbolized;
+    symbolized.plain_boundaries = false;
+    chart::S101GeometryPortrayal tracks(argv[1], symbolized);
+    expect(tracks, {0, 0, "RECTRC", {{"ORIENT", "91"}, {"CATTRK", "1"}, {"TRAFIC", "4"}}}, surface,
+           {"LineInstruction:NAVARE51", "PointInstruction:RECTRC56", "TextInstruction:091 deg"});
+    expect(tracks, {0, 0, "RECTRC", {{"ORIENT", "90"}, {"CATTRK", "1"}, {"TRAFIC", "4"}}}, curve,
+           {"LineInstruction:RECTRC10", "TextInstruction:090 deg"}, {"PointInstruction:RECTRC56"});
     expect(portrayal, {0, 0, "CONVYR", {{"CATCON", "1"}, {"VERCLR", "18"}}}, curve,
            {"SimpleLineStyle:dash,1.28,CHGRD", "TextInstruction:clr 18.0"});
     expect(portrayal, {0, 0, "DAMCON", {{"CATDAM", "3"}}}, surface,

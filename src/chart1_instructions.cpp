@@ -103,7 +103,7 @@ std::optional<Chart1PointInstruction> parse_symbol(const std::vector<std::string
     return result;
 }
 
-std::optional<Chart1PointInstruction> parse_text(const std::vector<std::string_view>& fields) {
+std::optional<Chart1PointInstruction> parse_text(const std::vector<std::string_view>& fields, bool s52_text) {
     if (fields.size() != 9 || (fields[7] != "CHBLK" && fields[7] != "CHMGD")) {
         return std::nullopt;
     }
@@ -128,8 +128,10 @@ std::optional<Chart1PointInstruction> parse_text(const std::vector<std::string_v
     result.vertical_justification = *vertical;
     result.text_body_mm = static_cast<float>(*pica) * 0.351F;
     result.offset_x_mm = *offset_x * result.text_body_mm;
-    result.offset_y_mm = *offset_y * result.text_body_mm;
+    // S-52 YOFFS is downwards. The renderer's portrayal offsets are upwards.
+    result.offset_y_mm = (s52_text ? -*offset_y : *offset_y) * result.text_body_mm;
     result.magenta = fields[7] == "CHMGD";
+    result.s52_text = s52_text;
     if (!std::isfinite(result.offset_x_mm) || !std::isfinite(result.offset_y_mm)) {
         return std::nullopt;
     }
@@ -138,6 +140,7 @@ std::optional<Chart1PointInstruction> parse_text(const std::vector<std::string_v
 
 using Surface = std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)>;
 using Context = std::unique_ptr<cairo_t, decltype(&cairo_destroy)>;
+using FontOptions = std::unique_ptr<cairo_font_options_t, decltype(&cairo_font_options_destroy)>;
 
 void check_cairo(cairo_status_t status) {
     if (status != CAIRO_STATUS_SUCCESS) {
@@ -147,7 +150,8 @@ void check_cairo(cairo_status_t status) {
 
 } // namespace
 
-std::vector<Chart1PointInstruction> parse_chart1_point_instructions(std::string_view instructions) {
+std::vector<Chart1PointInstruction> parse_chart1_point_instructions(std::string_view instructions,
+                                                                    bool s52_text) {
     std::vector<Chart1PointInstruction> result;
     for (const auto command : split_unquoted(instructions, ';')) {
         if (command.size() < 4 || command[2] != '(' || command.back() != ')') {
@@ -158,12 +162,40 @@ std::vector<Chart1PointInstruction> parse_chart1_point_instructions(std::string_
             continue;
         }
         const auto fields = split_unquoted(command.substr(3, command.size() - 4), ',');
-        auto instruction = kind == "SY" ? parse_symbol(fields) : parse_text(fields);
+        auto instruction = kind == "SY" ? parse_symbol(fields) : parse_text(fields, s52_text);
         if (instruction) {
             result.push_back(std::move(*instruction));
         }
     }
     return result;
+}
+
+void set_chart1_font(cairo_t* context, double pixels_per_mm) {
+    cairo_select_font_face(context, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    const FontOptions options(cairo_font_options_create(), cairo_font_options_destroy);
+    check_cairo(cairo_font_options_status(options.get()));
+    cairo_font_options_set_hint_style(options.get(), CAIRO_HINT_STYLE_NONE);
+    cairo_font_options_set_hint_metrics(options.get(), CAIRO_HINT_METRICS_OFF);
+    cairo_set_font_options(context, options.get());
+    cairo_set_font_size(context, chart1_reference_text_mm * pixels_per_mm);
+    check_cairo(cairo_status(context));
+}
+
+const Chart1FontMetrics& chart1_font_metrics() {
+    static const auto metrics = [] {
+        const Surface surface(cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1), cairo_surface_destroy);
+        const Context context(cairo_create(surface.get()), cairo_destroy);
+        constexpr double pixels_per_mm = 32;
+        set_chart1_font(context.get(), pixels_per_mm);
+        cairo_font_extents_t font{};
+        cairo_text_extents_t caps{};
+        cairo_font_extents(context.get(), &font);
+        cairo_text_extents(context.get(), "H", &caps);
+        return Chart1FontMetrics{static_cast<float>(caps.height / pixels_per_mm),
+                                 static_cast<float>(font.ascent / pixels_per_mm),
+                                 static_cast<float>(font.descent / pixels_per_mm)};
+    }();
+    return metrics;
 }
 
 std::vector<Chart1Glyph> make_chart1_glyphs(int raster_pixels_per_mm, std::uint32_t normal_color,
@@ -174,40 +206,34 @@ std::vector<Chart1Glyph> make_chart1_glyphs(int raster_pixels_per_mm, std::uint3
 
     const Surface font_surface(cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1), cairo_surface_destroy);
     const Context font_context(cairo_create(font_surface.get()), cairo_destroy);
-    check_cairo(cairo_status(font_context.get()));
-    cairo_select_font_face(font_context.get(), chart1_font_family, CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-    const auto body_pixels = static_cast<double>(chart1_reference_text_mm) * raster_pixels_per_mm;
-    cairo_set_font_size(font_context.get(), body_pixels);
-    cairo_font_extents_t font{};
-    cairo_font_extents(font_context.get(), &font);
-    const auto width = static_cast<int>(std::ceil(font.max_x_advance));
-    const auto height = static_cast<int>(std::ceil(font.ascent + font.descent));
-    if (width <= 0 || height <= 0) {
-        throw std::runtime_error("Invalid Chart 1 glyph dimensions");
-    }
-
-    const Surface surface(cairo_image_surface_create(CAIRO_FORMAT_A8, width, height), cairo_surface_destroy);
-    const Context context(cairo_create(surface.get()), cairo_destroy);
-    check_cairo(cairo_status(context.get()));
-    cairo_set_scaled_font(context.get(), cairo_get_scaled_font(font_context.get()));
-    const auto stride = cairo_image_surface_get_stride(surface.get());
+    set_chart1_font(font_context.get(), raster_pixels_per_mm);
 
     std::vector<Chart1Glyph> glyphs;
     glyphs.reserve(chart1_glyph_count);
     const auto rasterize = [&](char32_t code) {
-        cairo_set_operator(context.get(), CAIRO_OPERATOR_CLEAR);
-        cairo_paint(context.get());
-        cairo_set_operator(context.get(), CAIRO_OPERATOR_OVER);
-        cairo_set_source_rgba(context.get(), 1, 1, 1, 1);
-        cairo_move_to(context.get(), 0, font.ascent);
         char text[7]{};
         g_unichar_to_utf8(code, text);
+
+        cairo_text_extents_t extents{};
+        cairo_text_extents(font_context.get(), text, &extents);
+        // Transparent padding keeps antialiased ink inside the glyph viewport.
+        constexpr int padding = 2;
+        const auto left = static_cast<int>(std::floor(extents.x_bearing)) - padding;
+        const auto top = static_cast<int>(std::floor(extents.y_bearing)) - padding;
+        const auto width = static_cast<int>(std::ceil(extents.x_bearing + extents.width)) + padding - left;
+        const auto height = static_cast<int>(std::ceil(extents.y_bearing + extents.height)) + padding - top;
+        const Surface surface(cairo_image_surface_create(CAIRO_FORMAT_A8, width, height), cairo_surface_destroy);
+        const Context context(cairo_create(surface.get()), cairo_destroy);
+        cairo_set_scaled_font(context.get(), cairo_get_scaled_font(font_context.get()));
+        cairo_set_source_rgba(context.get(), 1, 1, 1, 1);
+        cairo_move_to(context.get(), -left, -top);
         cairo_show_text(context.get(), text);
         check_cairo(cairo_status(context.get()));
         cairo_surface_flush(surface.get());
 
         const auto* alpha = cairo_image_surface_get_data(surface.get());
-        Chart1Glyph glyph{code, width, height, false,
+        const auto stride = cairo_image_surface_get_stride(surface.get());
+        Chart1Glyph glyph{code, width, height, -left, -top, static_cast<float>(extents.x_advance), false,
                           std::vector<std::uint8_t>(static_cast<std::size_t>(width) * height * 4)};
         for (int y = 0; y < height; ++y) {
             for (int x = 0; x < width; ++x) {
@@ -229,7 +255,7 @@ std::vector<Chart1Glyph> make_chart1_glyphs(int raster_pixels_per_mm, std::uint3
         glyphs.push_back(std::move(glyph));
         glyphs.push_back(std::move(magenta));
     };
-    for (auto code = U'!'; code <= U'~'; ++code) {
+    for (auto code = U' '; code <= U'~'; ++code) {
         rasterize(code);
     }
     for (char32_t code = 0xa1U; code <= 0xffU; ++code) {

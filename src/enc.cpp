@@ -3,6 +3,7 @@
 #include "chart1_patterns.hpp"
 #include "feature_info.hpp"
 #include "portrayal.hpp"
+#include "portrayal_dates.hpp"
 #include "safety_edges.hpp"
 #include "portrayal_bundle.hpp"
 
@@ -161,6 +162,16 @@ bool empty_number(const OGRFeature& feature, int index) {
     return (type == OFTInteger || type == OFTReal) && feature.GetFieldAsDouble(index) == s57_empty_number;
 }
 
+std::string_view date_field(const OGRFeature& feature, const char* name) {
+    const int index = feature.GetFieldIndex(name);
+    return index >= 0 && feature.IsFieldSetAndNotNull(index) ? feature.GetFieldAsString(index) : "";
+}
+
+bool visible_on_dates(const OGRFeature& feature, const std::optional<PortrayalDateRange>& selection) {
+    return !selection || date_portrayal({date_field(feature, "DATSTA"), date_field(feature, "DATEND"),
+                                         date_field(feature, "PERSTA"), date_field(feature, "PEREND")}, selection).visible;
+}
+
 Color depth_color(const OGRFeature& feature, double safety_contour) {
     const auto minimum = number(feature, "DRVAL1");
     const auto maximum = number(feature, "DRVAL2");
@@ -242,11 +253,26 @@ Color chart_one_color(std::string_view token, const Chart1Patterns* patterns = n
 
 Style chart_one_style(const OGRFeature& feature, const Chart1Patterns* patterns) {
     const int index = feature.GetFieldIndex("SYMINS");
-    if (index < 0 || !feature.IsFieldSetAndNotNull(index)) {
-        return {};
-    }
+    std::string_view instructions = index >= 0 && feature.IsFieldSetAndNotNull(index)
+        ? feature.GetFieldAsString(index) : "";
     Style style{0, 0, Pass::hazards};
-    std::string_view instructions = feature.GetFieldAsString(index);
+    if (instructions.empty()) {
+        // S-52 SYMINS02 defines distinct defaults for curves and surfaces.
+        const auto primitive = number(feature, "PRIM");
+        if (primitive == 2) {
+            style.catalogue_strokes.push_back({.color = "CHMGD", .width = 0.6, .interval = 20,
+                .dashes = {{0, 3.6}, {7.2, 3.6}, {12.6, 3.6}, {17.4, 2.6}},
+                .symbols = {{"NEWOBJ01L", 5.4}}});
+        } else if (primitive == 3) {
+            auto& stroke = style.catalogue_strokes.emplace_back();
+            stroke.color = "CHMGD";
+            stroke.width = 0.64;
+            stroke.interval = 5.4;
+            stroke.dashes = {{0, 3.6}};
+            style.catalogue_symbols.push_back({.glyph = "NEWOBJ01"});
+        }
+        return style;
+    }
     while (!instructions.empty()) {
         if (instructions.starts_with("TX(") || instructions.starts_with("TE(")) {
             // Text instructions may themselves contain semicolons and parentheses.
@@ -535,6 +561,42 @@ struct GeosDeleter {
 using GeosGeometry = std::unique_ptr<GEOSGeometry, GeosDeleter>;
 using Feature = std::unique_ptr<OGRFeature, decltype(&OGRFeature::DestroyFeature)>;
 
+std::unordered_map<int, int> low_accuracy_edges(GDALDataset& dataset) {
+    std::unordered_map<int, int> qualities;
+    auto* edges = dataset.GetLayerByName("Edge");
+    if (!edges) {
+        return qualities;
+    }
+    edges->ResetReading();
+    for (Feature edge(edges->GetNextFeature(), OGRFeature::DestroyFeature); edge;
+         edge.reset(edges->GetNextFeature())) {
+        const auto quality = edge->GetFieldAsInteger("QUAPOS");
+        if (quality >= 2 && quality <= 9) {
+            qualities.emplace(edge->GetFieldAsInteger("RCID"), quality);
+        }
+    }
+    edges->ResetReading();
+    return qualities;
+}
+
+int coastline_quality(const OGRFeature& feature, const std::unordered_map<int, int>& qualities) {
+    if (qualities.empty()) {
+        return 0;
+    }
+    int count{};
+    const auto* edges = feature.GetFieldAsIntegerList(feature.GetFieldIndex("NAME_RCID"), &count);
+    if (!edges || count <= 0) {
+        return 0;
+    }
+    // A single catalogue line style covers the whole curve. Use the low
+    // accuracy style only when it applies to every constituent S-57 edge.
+    if (std::ranges::all_of(std::span(edges, static_cast<std::size_t>(count)),
+                            [&](int id) { return qualities.contains(id); })) {
+        return qualities.at(edges[0]);
+    }
+    return 0;
+}
+
 bool underwater_hazard(std::string_view acronym) {
     return acronym == "OBSTRN" || acronym == "UWTROC" || acronym == "WRECKS";
 }
@@ -621,7 +683,7 @@ public:
           patterns_(patterns), metres_per_mm_(metres_per_mm), settings_(settings),
           safety_contour_(safety_contour) {}
 
-    void read(std::string_view acronym, const OGRFeature& feature) {
+    void read(std::string_view acronym, const OGRFeature& feature, int spatial_quality) {
         const auto* geometry = feature.GetGeometryRef();
         if (!geometry || geometry->IsEmpty()) {
             return;
@@ -651,8 +713,11 @@ public:
         const bool safety_line = acronym == "DEPCNT" && number(feature, "VALDCO") == safety_contour_;
         if (patterns_ && patterns_->geometry_portrayal && primitive >= 2 && primitive <= 3 &&
             acronym != "NEWOBJ" && acronym != "M_NSYS" && !underwater_hazard(acronym)) {
-            resolve_catalogue_style(feature_point({0, 0}, acronym, feature), primitive, commands, style,
-                                    safety_line);
+            auto attributes = feature_point({0, 0}, acronym, feature);
+            if (spatial_quality != 0) {
+                attributes.attributes.emplace_back("QUAPOS", std::to_string(spatial_quality));
+            }
+            resolve_catalogue_style(attributes, primitive, commands, style, safety_line);
         }
         if (patterns_ && safety_line) {
             // The S-101 depth-area rule emits DEPSC on the shared safety edge.
@@ -1000,9 +1065,13 @@ private:
         return scene_.points.size() - 1;
     }
 
-    void add_chart_instruction(XY position, const OGRFeature& feature, std::string instruction) {
+    void add_chart_instruction(XY position, const OGRFeature& feature, std::string instruction,
+                               bool catalogue_text = false) {
         EncPoint point{static_cast<float>(position.x), static_cast<float>(position.y), "NEWOBJ", {}};
         point.attributes.emplace_back("SYMINS", std::move(instruction));
+        if (catalogue_text) {
+            point.attributes.emplace_back("S101_TEXT", "1");
+        }
         if (const auto scamin = number(feature, "SCAMIN")) {
             point.attributes.emplace_back("SCAMIN", std::to_string(*scamin));
         }
@@ -1043,7 +1112,7 @@ private:
             }
         }
         if (!text_block.empty()) {
-            add_chart_instruction(center, feature, std::move(text_block));
+            add_chart_instruction(center, feature, std::move(text_block), true);
         }
     }
 
@@ -1641,6 +1710,8 @@ EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout,
                           settings, safety_contour);
     const bool quality_examples = settings.chart_one && cell_id == "AA5C1HIO";
     const bool data_quality = settings.data_quality.value_or(quality_examples);
+    const auto coastline_qualities = patterns && patterns->geometry_portrayal && dataset->GetLayerByName("COALNE")
+        ? low_accuracy_edges(*dataset) : std::unordered_map<int, int>{};
     for (int i = 0; i < dataset->GetLayerCount(); ++i) {
         auto* layer = dataset->GetLayer(i);
         if (!layer) {
@@ -1660,10 +1731,11 @@ EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout,
                     const auto category = number(*feature, "CATCOV").value_or(1);
                     reader.include_coverage(*geometry, static_cast<int>(category));
                 }
-            } else {
+            } else if (visible_on_dates(*feature, settings.date_range)) {
                 reader.inspect(cell_id, acronym, *feature);
                 if (acronym != "M_QUAL" || data_quality) {
-                    reader.read(acronym, *feature);
+                    const auto spatial_quality = acronym == "COALNE" ? coastline_quality(*feature, coastline_qualities) : 0;
+                    reader.read(acronym, *feature, spatial_quality);
                 }
             }
         }

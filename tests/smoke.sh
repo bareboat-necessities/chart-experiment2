@@ -86,6 +86,21 @@ check_portrayals_differ() {
 
 check_vector_pdf full-chart 'ECDIS SYMBOLS' --chart1
 grep -Fq 'Scene cache hit S-57 Chart 1' "$work_dir/full-chart-export.log"
+check_vector_pdf display-active 'Fl(2) W 10s' --panel AA5C1AB1 --pdf-scale 14000 \
+    --date-range 2014-08-27,2014-08-27
+check_vector_pdf display-expired 'Information about chart display' --panel AA5C1AB1 --pdf-scale 14000 \
+    --date-range 2014-08-28,2014-08-28
+if grep -Fq 'Fl(2) W 10s' "$work_dir/display-expired-text.log"; then
+    printf '%s\n' 'Expired Chart 1 light appeared after the encoded end date' >&2
+    exit 1
+fi
+check_vector_pdf display-winter 'Information about chart display' --panel AA5C1AB1 --pdf-scale 14000 \
+    --date-range 2014-12-01,2014-12-01
+check_portrayals_differ display-expired display-winter 'Active and inactive seasonal buoy' 500
+if "$viewer" --help --date-range 2014-02-29,2014-03-01 > "$work_dir/invalid-date.log" 2>&1; then
+    printf '%s\n' 'Invalid portrayal date was accepted' >&2
+    exit 1
+fi
 if [ -n "$corrected_archive" ]; then
     check_vector_pdf corrected-chart 'ECDIS SYMBOLS' --chart1-archive "$corrected_archive"
     grep -Fq '(14 cells,' "$work_dir/corrected-chart-export.log"
@@ -111,6 +126,9 @@ run_and_record "$work_dir/buoy-simplified-warm.log" "$viewer" --cache-dir "$cach
     --panel AA5C1QO1 --symbols simplified --prepare-only
 grep -Fq 'Scene cache hit AA5C1QO1' "$work_dir/buoy-simplified-warm.log"
 check_portrayals_differ buoy-traditional buoy-simplified 'Traditional and simplified buoy symbols' 500
+check_vector_pdf topmarks-dangers-off 'Topmarks (Q)' --panel AA5C1QO2 --pdf-scale 14000 --shallow-water-dangers off
+check_vector_pdf topmarks-dangers-on 'Topmarks (Q)' --panel AA5C1QO2 --pdf-scale 14000 --shallow-water-dangers on
+check_portrayals_differ topmarks-dangers-off topmarks-dangers-on 'Shallow-water isolated-danger portrayal' 500
 check_vector_pdf noaa-boston '' --cell US5BOSCD
 grep -Eq '(L?Fl|Q)(\([0-9]+\))?[[:blank:]]*[WRGY][[:blank:]]*[0-9]+(\.[0-9]+)?s' \
     "$work_dir/noaa-boston-text.log"

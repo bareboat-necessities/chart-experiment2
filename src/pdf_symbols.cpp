@@ -32,33 +32,19 @@ bool is_chart_text(std::string_view name) {
     return name.starts_with("$G_") || name.starts_with("$M_");
 }
 
-void set_chart_font(cairo_t* context, double pixels_per_mm) {
-    cairo_select_font_face(context, chart1_font_family, CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-    cairo_set_font_size(context, chart1_reference_text_mm * pixels_per_mm);
-}
-
-double label_baseline() {
-    const std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> surface(
-        cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1), &cairo_surface_destroy);
-    const std::unique_ptr<cairo_t, decltype(&cairo_destroy)> context(cairo_create(surface.get()), &cairo_destroy);
-    set_chart_font(context.get(), portrayal_raster_pixels_per_mm);
-    cairo_font_extents_t extents{};
-    cairo_font_extents(context.get(), &extents);
-    return extents.ascent * portrayal_pixels_per_mm / portrayal_raster_pixels_per_mm;
-}
-
-void draw_text(cairo_t* context, std::string_view name, double baseline, const PaletteColors& colors) {
+void draw_text(cairo_t* context, std::string_view name, const AtlasSymbol& glyph,
+               const PaletteColors& colors) {
     unsigned code{};
     const auto end = name.data() + name.size();
     const auto parsed = std::from_chars(name.data() + 3, end, code);
     if (parsed.ec != std::errc{} || parsed.ptr != end || !chart1_glyph_supported(code)) {
         throw std::runtime_error("Invalid Chart 1 PDF glyph " + std::string(name));
     }
-    set_chart_font(context, portrayal_pixels_per_mm);
+    set_chart1_font(context, portrayal_pixels_per_mm);
     const auto color = colors.color(name.starts_with("$M_") ? "CHMGD" : "CHBLK");
     cairo_set_source_rgb(context, (color & 0xffU) / 255.0, ((color >> 8U) & 0xffU) / 255.0,
                          ((color >> 16U) & 0xffU) / 255.0);
-    cairo_move_to(context, 0, baseline);
+    cairo_move_to(context, glyph.anchor_x, glyph.anchor_y);
     char text[7]{};
     g_unichar_to_utf8(code, text);
     cairo_show_text(context, text);
@@ -130,7 +116,6 @@ struct PdfSymbols::Assets {
 
     CatalogueSymbols catalogue;
     const PaletteColors& colors;
-    double baseline = label_baseline();
     std::vector<Entry> entries;
     std::unordered_map<std::uint64_t, std::size_t> exact;
 };
@@ -156,7 +141,7 @@ void PdfSymbols::draw(cairo_t* context, const SymbolInstance& instance) {
     cairo_translate(context, -(instance.u0 - atlas.u0) * pixels_per_u,
                      -(instance.v0 - atlas.v0) * pixels_per_v);
     if (is_chart_text(entry.name)) {
-        draw_text(context, entry.name, assets_->baseline, assets_->colors);
+        draw_text(context, entry.name, atlas, assets_->colors);
     } else {
         draw_svg(context, entry, assets_->catalogue);
     }
