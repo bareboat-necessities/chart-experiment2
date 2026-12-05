@@ -1,5 +1,7 @@
 #pragma once
 
+#include "scene.hpp"
+
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -12,7 +14,7 @@ struct MagneticVariation {
     std::optional<int> reference_year;
     std::optional<double> annual_minutes_east;
     std::string location;
-    bool is_point{};
+    std::optional<EncOrigin> position;
 
     bool operator==(const MagneticVariation&) const = default;
 };

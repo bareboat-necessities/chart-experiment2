@@ -182,19 +182,21 @@ std::string cell_vertical_datum(OGRLayer* layer, std::optional<int> default_code
     return summary;
 }
 
-std::string magnetic_location(const OGRFeature& feature) {
+std::optional<EncOrigin> magnetic_position(const OGRFeature& feature) {
     const auto* geometry = feature.GetGeometryRef();
-    if (!geometry || geometry->IsEmpty()) {
+    if (!geometry || geometry->IsEmpty() || wkbFlatten(geometry->getGeometryType()) != wkbPoint) {
         return {};
     }
-    if (wkbFlatten(geometry->getGeometryType()) == wkbPoint) {
-        const auto* point = geometry->toPoint();
-        const auto longitude = point->getX();
-        const auto latitude = point->getY();
-        if (!std::isfinite(longitude) || std::abs(longitude) > 180 ||
-            !std::isfinite(latitude) || std::abs(latitude) > 90) {
-            return {};
-        }
+    const auto* point = geometry->toPoint();
+    if (std::abs(point->getX()) <= 180 && std::abs(point->getY()) <= 90) {
+        return EncOrigin{point->getX(), point->getY()};
+    }
+    return {};
+}
+
+std::string magnetic_location(const OGRFeature& feature, const std::optional<EncOrigin>& position) {
+    if (position) {
+        const auto [longitude, latitude] = *position;
         std::ostringstream location;
         location.imbue(std::locale::classic());
         location << std::fixed << std::setprecision(6)
@@ -202,12 +204,11 @@ std::string magnetic_location(const OGRFeature& feature) {
                  << std::abs(longitude) << "° " << (longitude < 0 ? 'W' : 'E');
         return std::move(location).str();
     }
+    const auto* geometry = feature.GetGeometryRef();
+    if (!geometry || geometry->IsEmpty()) return {};
     const auto record = positive_field(feature, "RCID");
-    const auto dimension = geometry->getDimension();
-    if (dimension != 1 && dimension != 2) {
-        return {};
-    }
-    std::string label = dimension == 1 ? "Encoded line" : "Encoded area";
+    if (geometry->getDimension() != 2) return {};
+    const std::string label = "Encoded area";
     return record ? label + " (RCID " + std::to_string(*record) + ')' : label;
 }
 
@@ -220,10 +221,11 @@ void read_magnetic_variations(OGRLayer& layer, std::vector<MagneticVariation>& v
         const auto text = string_field(*feature, "RYRMGV");
         const auto year = text.size() == 4 ? parse_integer(text) : std::nullopt;
         const auto change = real_field(*feature, "VALACM");
-        const auto* geometry = feature->GetGeometryRef();
-        const bool is_point = geometry && wkbFlatten(geometry->getGeometryType()) == wkbPoint;
+        const auto position = magnetic_position(*feature);
+        const auto location = magnetic_location(*feature, position);
+        if (location.empty()) continue;
         const MagneticVariation value{*variation, year && *year > 0 ? year : std::nullopt,
-                                      change, magnetic_location(*feature), is_point};
+                                      change, location, position};
         if (std::ranges::find(variations, value) == variations.end()) {
             variations.push_back(value);
         }

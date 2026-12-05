@@ -27,6 +27,12 @@ struct ChartBounds {
     float max_y{};
 };
 
+struct EncOrigin {
+    double longitude{};
+    double latitude{};
+    bool operator==(const EncOrigin&) const = default;
+};
+
 // Three vertices in normalized sprite coordinates. A zero triangle denotes a full sprite.
 using SymbolClipTriangle = std::array<std::uint16_t, 6>;
 inline constexpr double symbol_clip_extent = 65'535.0;
@@ -74,6 +80,7 @@ struct FeatureInfo {
 
 struct EncScene {
     ChartBounds bounds;
+    EncOrigin origin;
     std::vector<ChartVertex> triangles;
     std::vector<ChartVertex> lines;
     std::vector<EncPoint> points;
@@ -108,6 +115,7 @@ struct AtlasImage {
 
 struct RenderScene {
     ChartBounds bounds;
+    EncOrigin origin;
     std::vector<ChartVertex> triangles;
     std::vector<ChartVertex> lines;
     std::vector<SymbolInstance> symbols;

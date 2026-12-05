@@ -1,6 +1,7 @@
 #include "enc.hpp"
 #include "chart1_instructions.hpp"
 #include "chart1_patterns.hpp"
+#include "chart_projection.hpp"
 #include "feature_info.hpp"
 #include "portrayal.hpp"
 #include "portrayal_dates.hpp"
@@ -20,6 +21,7 @@
 #include <memory>
 #include <numbers>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -44,42 +46,9 @@ constexpr Color regulation = rgba(192, 69, 209);
 constexpr Color general = rgba(0, 0, 0);
 
 constexpr double degree = std::numbers::pi / 180;
-constexpr double earth_radius = 6'378'137;
 constexpr std::size_t chart1_repeat_limit = 100'000;
 
-struct XY {
-    double x;
-    double y;
-};
-
-class Projection {
-public:
-    explicit Projection(double longitude, double latitude)
-        : longitude_(longitude), northing_(northing(latitude)),
-          metres_(earth_radius * std::cos(bounded_latitude(latitude) * degree)) {}
-
-    XY operator()(double longitude, double latitude) const {
-        if (!std::isfinite(longitude) || !std::isfinite(latitude) || std::abs(latitude) > 90) {
-            const auto missing = std::numeric_limits<double>::quiet_NaN();
-            return {missing, missing};
-        }
-        return {std::remainder(longitude - longitude_, 360.0) * degree * metres_,
-                (northing(latitude) - northing_) * metres_};
-    }
-
-private:
-    static double bounded_latitude(double latitude) {
-        return std::clamp(latitude, -85.0511287798, 85.0511287798);
-    }
-
-    static double northing(double latitude) {
-        return std::asinh(std::tan(bounded_latitude(latitude) * degree));
-    }
-
-    double longitude_;
-    double northing_;
-    double metres_;
-};
+using XY = Projection::Position;
 
 class Bounds {
 public:
@@ -210,6 +179,14 @@ struct PositionedText {
     bool magenta{};
 };
 
+using SourcePosition = std::pair<double, double>;
+using SourceSegment = std::array<SourcePosition, 2>;
+
+struct ApproximateBoundary {
+    std::set<SourceSegment> segments;
+    std::vector<Chart1Stroke> strokes;
+};
+
 struct Style {
     Color fill{};
     Color edge{};
@@ -223,6 +200,7 @@ struct Style {
     std::vector<std::string_view> catalogue_fills{};
     std::vector<PositionedSymbol> catalogue_symbols{};
     std::vector<PositionedText> catalogue_text{};
+    const ApproximateBoundary* approximate_boundary{};
 };
 
 Color chart_one_color(std::string_view token, const Chart1Patterns* patterns = nullptr) {
@@ -579,40 +557,41 @@ struct GeosDeleter {
 using GeosGeometry = std::unique_ptr<GEOSGeometry, GeosDeleter>;
 using Feature = std::unique_ptr<OGRFeature, decltype(&OGRFeature::DestroyFeature)>;
 
-std::unordered_map<int, int> low_accuracy_edges(GDALDataset& dataset) {
-    std::unordered_map<int, int> qualities;
-    auto* edges = dataset.GetLayerByName("Edge");
-    if (!edges) {
-        return qualities;
-    }
-    edges->ResetReading();
-    for (Feature edge(edges->GetNextFeature(), OGRFeature::DestroyFeature); edge;
-         edge.reset(edges->GetNextFeature())) {
-        const auto quality = edge->GetFieldAsInteger("QUAPOS");
-        if (quality >= 2 && quality <= 9) {
-            qualities.emplace(edge->GetFieldAsInteger("RCID"), quality);
-        }
-    }
-    edges->ResetReading();
-    return qualities;
+using ApproximateEdges = std::unordered_map<int, std::vector<SourceSegment>>;
+
+SourceSegment segment_at(const OGRLineString& source, int end) {
+    const SourcePosition first{source.getX(end - 1), source.getY(end - 1)};
+    const SourcePosition second{source.getX(end), source.getY(end)};
+    return first <= second ? SourceSegment{first, second} : SourceSegment{second, first};
 }
 
-int coastline_quality(const OGRFeature& feature, const std::unordered_map<int, int>& qualities) {
-    if (qualities.empty()) {
-        return 0;
-    }
+ApproximateEdges index_approximate_edges(GDALDataset& dataset) {
+    ApproximateEdges edges;
+    for_each_approximate_edge(dataset, [&](int id, const OGRLineString& line) {
+        auto& segments = edges[id];
+        segments.reserve(line.getNumPoints() - 1);
+        for (int i = 1; i < line.getNumPoints(); ++i) segments.push_back(segment_at(line, i));
+    });
+    return edges;
+}
+
+std::set<SourceSegment> linked_approximate_segments(const OGRFeature& feature, const ApproximateEdges& edges) {
+    std::set<SourceSegment> segments;
+    if (edges.empty()) return segments;
     int count{};
-    const auto* edges = feature.GetFieldAsIntegerList(feature.GetFieldIndex("NAME_RCID"), &count);
-    if (!edges || count <= 0) {
-        return 0;
+    int names_count{};
+    const auto* record_ids = feature.GetFieldAsIntegerList(feature.GetFieldIndex("NAME_RCID"), &count);
+    const auto* record_names = feature.GetFieldAsIntegerList(feature.GetFieldIndex("NAME_RCNM"), &names_count);
+    if (record_ids && record_names && count == names_count) {
+        constexpr int edge_record = 130;
+        for (int index = 0; index < count; ++index) {
+            const auto edge = edges.find(record_ids[index]);
+            if (record_names[index] == edge_record && edge != edges.end()) {
+                segments.insert(edge->second.begin(), edge->second.end());
+            }
+        }
     }
-    // A single catalogue line style covers the whole curve. Use the low
-    // accuracy style only when it applies to every constituent S-57 edge.
-    if (std::ranges::all_of(std::span(edges, static_cast<std::size_t>(count)),
-                            [&](int id) { return qualities.contains(id); })) {
-        return qualities.at(edges[0]);
-    }
-    return 0;
+    return segments;
 }
 
 bool underwater_hazard(std::string_view acronym) {
@@ -696,12 +675,27 @@ class GeometryReader {
 public:
     explicit GeometryReader(Projection projection, EncCellLayout* layout,
                             const Chart1Patterns* patterns, double metres_per_mm,
-                            const PortrayalSettings& settings, double safety_contour)
+                            const PortrayalSettings& settings, double safety_contour,
+                            const ApproximateEdges& approximate_edges)
         : projection_(projection), surrounding_depths_(geos_.context), layout_(layout),
           patterns_(patterns), metres_per_mm_(metres_per_mm), settings_(settings),
-          safety_contour_(safety_contour) {}
+          safety_contour_(safety_contour), approximate_edges_(approximate_edges) {}
 
-    void read(std::string_view acronym, const OGRFeature& feature, int spatial_quality) {
+    void read_buoyage_systems(OGRLayer& layer) {
+        layer.ResetReading();
+        for (Feature feature(layer.GetNextFeature(), OGRFeature::DestroyFeature); feature;
+             feature.reset(layer.GetNextFeature())) {
+            const auto* geometry = feature->GetGeometryRef();
+            if (geometry && !geometry->IsEmpty() && geometry->getDimension() == 2) {
+                auto copy = std::unique_ptr<OGRGeometry>(geometry->clone());
+                const auto system = static_cast<int>(number(*feature, "MARSYS").value_or(0));
+                if (copy) buoyage_systems_.emplace_back(system, std::move(copy));
+            }
+        }
+        layer.ResetReading();
+    }
+
+    void read(std::string_view acronym, const OGRFeature& feature) {
         const auto* geometry = feature.GetGeometryRef();
         if (!geometry || geometry->IsEmpty()) {
             return;
@@ -728,14 +722,16 @@ public:
             style.edge = patterns_->palette.from_day(style.edge);
         }
         std::vector<std::string> commands;
+        ApproximateBoundary approximate;
         const bool safety_line = acronym == "DEPCNT" && number(feature, "VALDCO") == safety_contour_;
         if (patterns_ && patterns_->geometry_portrayal && primitive >= 2 && primitive <= 3 &&
             acronym != "NEWOBJ" && acronym != "M_NSYS" && !underwater_hazard(acronym)) {
             auto attributes = feature_point({0, 0}, acronym, feature);
-            if (spatial_quality != 0) {
-                attributes.attributes.emplace_back("QUAPOS", std::to_string(spatial_quality));
-            }
             resolve_catalogue_style(attributes, primitive, commands, style, safety_line);
+            if (acronym == "COALNE" || acronym == "DEPCNT") {
+                approximate = approximate_boundary(feature, attributes, primitive, safety_line);
+                style.approximate_boundary = approximate.strokes.empty() ? nullptr : &approximate;
+            }
         }
         if (patterns_ && safety_line) {
             // The S-101 depth-area rule emits DEPSC on the shared safety edge.
@@ -758,7 +754,8 @@ public:
         line_stroke(source, stroke);
     }
 
-    void inspect(std::string_view source_cell, std::string_view acronym, const OGRFeature& feature) {
+    void inspect(std::string_view source_cell, std::string_view acronym, const OGRFeature& feature,
+                 bool include_extent = false) {
         const auto* geometry = feature.GetGeometryRef();
         if (!geometry || geometry->IsEmpty()) {
             return;
@@ -774,6 +771,10 @@ public:
         }
         OGREnvelope envelope;
         projected->getEnvelope(&envelope);
+        if (include_extent) {
+            geometry_bounds_.include({envelope.MinX, envelope.MinY});
+            geometry_bounds_.include({envelope.MaxX, envelope.MaxY});
+        }
         FeatureInfo info;
         info.bounds = {static_cast<float>(envelope.MinX), static_cast<float>(envelope.MinY),
                        static_cast<float>(envelope.MaxX), static_cast<float>(envelope.MaxY)};
@@ -880,6 +881,37 @@ private:
         int primitive;
     };
 
+    ApproximateBoundary approximate_boundary(const OGRFeature& source, const EncPoint& source_attributes,
+                                             int primitive, bool safety_line = false) {
+        ApproximateBoundary result;
+        result.segments = linked_approximate_segments(source, approximate_edges_);
+        if (result.segments.empty()) return result;
+        // One official rule evaluation supplies the stroke for all of the
+        // approximate segments. Retain normal placement and fills on the whole feature.
+        auto attributes = source_attributes;
+        attributes.attributes.emplace_back("QUAPOS", "4");
+        const auto category = number(source, "CATOBS");
+        if (attributes.acronym == "OBSTRN" && primitive == 3 && category == 7) {
+            if (const auto stroke = patterns_->lines.find("LOWACC41"); stroke != patterns_->lines.end()) {
+                result.strokes = stroke->second;
+            }
+        } else {
+            // The OBSTRN07 curve rule supplies the low-accuracy variants for
+            // an obstruction perimeter or a standalone obstruction line.
+            const auto stroke_primitive = attributes.acronym == "OBSTRN" && primitive == 3 ? 2 : primitive;
+            const auto commands = patterns_->geometry_portrayal->commands(attributes, stroke_primitive);
+            result.strokes = expand_catalogue_commands(*patterns_, commands, Pass::boundaries, false, false)
+                                 .catalogue_strokes;
+        }
+        if (safety_line) {
+            for (auto& stroke : result.strokes) {
+                stroke.color = "DEPSC";
+                stroke.width = 0.64;
+            }
+        }
+        return result;
+    }
+
     void resolve_catalogue_style(const EncPoint& feature, int primitive, std::vector<std::string>& commands,
                                  Style& style, bool safety_line = false) {
         try {
@@ -924,8 +956,11 @@ private:
             // Keeping an old representative point remains the fallback if the rule
             // returns neither a symbol nor a numerical label for this geometry.
             std::vector<std::string> commands;
+            ApproximateBoundary approximate;
             if (patterns_->geometry_portrayal) {
                 resolve_catalogue_style(scene_.points[hazard.first_point], hazard.primitive, commands, style);
+                approximate = approximate_boundary(source, scene_.points[hazard.first_point], hazard.primitive);
+                style.approximate_boundary = approximate.strokes.empty() ? nullptr : &approximate;
             }
             style.surface_symbol = false;
             read_geometry(*source.GetGeometryRef(), acronym, source, style, false);
@@ -1074,6 +1109,31 @@ private:
         if (settings_.chart_one) {
             point.attributes.emplace_back("PORTRAYAL_METRES_PER_MM", std::to_string(metres_per_mm_));
         }
+        if (acronym == "NEWOBJ" && !buoyage_systems_.empty()) {
+            const auto* geometry = feature.GetGeometryRef();
+            if (geometry && wkbFlatten(geometry->getGeometryType()) == wkbPoint) {
+                std::optional<int> system;
+                for (const auto& [category, area] : buoyage_systems_) {
+                    if (!area->Intersects(geometry)) continue;
+                    if (system && *system != category) {
+                        system.reset();
+                        break;
+                    }
+                    system = category;
+                }
+                if (system == 1 || system == 2) {
+                    point.attributes.emplace_back("PORTRAYAL_BUOYAGE_SYSTEM", std::to_string(*system));
+                }
+            }
+        }
+        if (acronym == "LIGHTS") {
+            int types_count{}, ids_count{};
+            const auto* types = feature.GetFieldAsIntegerList("NAME_RCNM", &types_count);
+            const auto* ids = feature.GetFieldAsIntegerList("NAME_RCID", &ids_count);
+            if (types_count == 1 && ids_count == 1 && types[0] == 110 && ids[0] > 0) {
+                point.attributes.emplace_back("PORTRAYAL_LIGHT_NODE", std::to_string(ids[0]));
+            }
+        }
         return point;
     }
 
@@ -1139,6 +1199,35 @@ private:
     }
 
     void line(const OGRLineString& source, const Style& style) {
+        const auto* approximate = style.approximate_boundary;
+        if (!approximate || source.getNumPoints() < 2) {
+            line_run(source, style);
+            return;
+        }
+        OGRLineString run;
+        run.addPoint(source.getX(0), source.getY(0));
+        bool is_approximate = approximate->segments.contains(segment_at(source, 1));
+        const auto emit_run = [&] {
+            if (is_approximate) {
+                for (const auto& stroke : approximate->strokes) line_stroke(run, stroke);
+            } else {
+                line_run(run, style);
+            }
+        };
+        for (int i = 1; i < source.getNumPoints(); ++i) {
+            const bool next_approximate = approximate->segments.contains(segment_at(source, i));
+            if (next_approximate != is_approximate) {
+                emit_run();
+                run.empty();
+                run.addPoint(source.getX(i - 1), source.getY(i - 1));
+                is_approximate = next_approximate;
+            }
+            run.addPoint(source.getX(i), source.getY(i));
+        }
+        emit_run();
+    }
+
+    void line_run(const OGRLineString& source, const Style& style) {
         if (!style.catalogue_strokes.empty()) {
             for (const auto& stroke : style.catalogue_strokes) {
                 line_stroke(source, stroke);
@@ -1586,6 +1675,7 @@ private:
     }
 
     Projection projection_;
+    std::vector<std::pair<int, std::unique_ptr<OGRGeometry>>> buoyage_systems_;
     Geos geos_;
     SurroundingDepths surrounding_depths_;
     Bounds coverage_;
@@ -1599,6 +1689,7 @@ private:
     double metres_per_mm_;
     const PortrayalSettings& settings_;
     double safety_contour_;
+    const ApproximateEdges& approximate_edges_;
     std::unordered_set<std::string> unsupported_geometry_rules_;
     std::unordered_set<std::string> fallback_classes_;
     std::vector<DeferredHazard> deferred_hazards_;
@@ -1636,6 +1727,76 @@ bool drawable_layer(std::string_view name) {
     return name != "DSID" && name != "IsolatedNode" && name != "ConnectedNode" &&
         name != "Edge" && name != "Face" && !name.starts_with("M_") && !name.starts_with("$");
 }
+
+class SectorLightRelationships {
+public:
+    void observe(std::string_view acronym, const OGRFeature& feature) {
+        // S-57 UOC §12.1 allows a LIGHTS record itself to be the master when
+        // the underlying structure is unknown. Other aid structures may be
+        // point, curve or surface features.
+        constexpr std::array<std::string_view, 20> structures{
+            "BRIDGE", "BUISGL", "CRANES", "DAYMAR", "FLODOC", "FORSTC", "FSHFAC", "HULKES",
+            "LITFLT", "LITVES", "LNDMRK", "MORFAC", "OFSPLF", "PILPNT", "PONTON", "PYLONS",
+            "OBSTRN", "SILTNK", "SLCONS", "WRECKS",
+        };
+        const bool collection = acronym == "C_AGGR";
+        const bool light = acronym == "LIGHTS";
+        if (!collection && !light && !acronym.starts_with("BOY") && !acronym.starts_with("BCN") &&
+            std::ranges::find(structures, acronym) == structures.end()) {
+            return;
+        }
+        const std::string_view owner = feature.GetFieldAsString("LNAM");
+        if (owner.empty()) return;
+        const auto* references = feature.GetFieldAsStringList("LNAM_REFS");
+        int count{};
+        const auto* roles = feature.GetFieldAsIntegerList("FFPT_RIND", &count);
+        if (count == 0 || CSLCount(references) != count) return;
+        const auto expected = collection ? 3 : 2;
+        if (!std::ranges::all_of(std::span(roles, static_cast<std::size_t>(count)),
+                                 [expected](int role) { return role == expected; })) {
+            return;
+        }
+        auto& associations = collection ? ranges_ : structures_;
+        for (int i = 0; i < count; ++i) {
+            if (*references[i] != '\0' && references[i] != owner) assign(associations, references[i], owner);
+        }
+        if (light) assign(structures_, std::string(owner), owner);
+    }
+
+    void apply(std::span<EncPoint> points, std::string_view cell) const {
+        for (auto& point : points) {
+            if (point.acronym != "LIGHTS") continue;
+            const auto field = [&](std::string_view name) -> std::string_view {
+                const auto it = std::ranges::find(point.attributes, name,
+                                                   &std::pair<std::string, std::string>::first);
+                return it == point.attributes.end() ? std::string_view{} : it->second;
+            };
+            const auto node = field("PORTRAYAL_LIGHT_NODE");
+            if (node.empty()) continue;
+            const std::string id(field("LNAM"));
+            const auto structure = structures_.find(id);
+            if (structure == structures_.end() || structure->second.empty()) continue;
+            const auto range = ranges_.find(id);
+            if (range != ranges_.end() && range->second.empty()) continue;
+            auto key = std::string(cell) + '/' + structure->second + '/' + std::string(node);
+            if (range != ranges_.end()) key += '/' + range->second;
+            point.attributes.emplace_back("PORTRAYAL_SECTOR_GROUP", std::move(key));
+        }
+    }
+
+private:
+    using Associations = std::unordered_map<std::string, std::string>;
+
+    static void assign(Associations& associations, std::string member, std::string_view owner) {
+        const auto [found, inserted] = associations.try_emplace(std::move(member), owner);
+        // More than one master or range is ambiguous. Retain an empty marker
+        // so further references cannot resolve the conflict by read order.
+        if (!inserted && found->second != owner) found->second.clear();
+    }
+
+    Associations structures_;
+    Associations ranges_;
+};
 
 XY find_reference(GDALDataset& dataset) {
     if (auto* coverage = dataset.GetLayerByName("M_COVR")) {
@@ -1683,7 +1844,8 @@ EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout,
     GDALAllRegister();
     const char* const drivers[] = {"S57", nullptr};
     const char* const options[] = {"UPDATES=APPLY", "RECODE_BY_DSSI=ON", "RETURN_LINKAGES=ON",
-                                  "RETURN_PRIMITIVES=ON", "PRESERVE_EMPTY_NUMBERS=ON", nullptr};
+                                  "LIST_AS_STRING=ON",
+                                  "RETURN_PRIMITIVES=ON", "LNAM_REFS=ON", "PRESERVE_EMPTY_NUMBERS=ON", nullptr};
     std::unique_ptr<GDALDataset, decltype(&GDALClose)> dataset(
         static_cast<GDALDataset*>(GDALOpenEx(base_cell.c_str(), GDAL_OF_VECTOR | GDAL_OF_VERBOSE_ERROR,
                                              drivers, options, nullptr)),
@@ -1728,12 +1890,18 @@ EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout,
     if (patterns && patterns->geometry_portrayal) {
         patterns->geometry_portrayal->set_safety_contour(safety_contour);
     }
+    const auto approximate_edges = patterns && patterns->geometry_portrayal
+        ? index_approximate_edges(*dataset) : ApproximateEdges{};
     GeometryReader reader(Projection(origin.longitude, origin.latitude), layout, patterns, metres_per_mm,
-                          settings, safety_contour);
+                          settings, safety_contour, approximate_edges);
+    if (dataset->GetLayerByName("NEWOBJ")) {
+        if (auto* systems = dataset->GetLayerByName("M_NSYS")) {
+            reader.read_buoyage_systems(*systems);
+        }
+    }
     const bool quality_examples = settings.chart_one && cell_id == "AA5C1HIO";
     const bool data_quality = settings.data_quality.value_or(quality_examples);
-    const auto coastline_qualities = patterns && patterns->geometry_portrayal && dataset->GetLayerByName("COALNE")
-        ? low_accuracy_edges(*dataset) : std::unordered_map<int, int>{};
+    SectorLightRelationships light_relationships;
     for (int i = 0; i < dataset->GetLayerCount(); ++i) {
         auto* layer = dataset->GetLayer(i);
         if (!layer) {
@@ -1754,10 +1922,14 @@ EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout,
                     reader.include_coverage(*geometry, static_cast<int>(category));
                 }
             } else if (visible_on_dates(*feature, settings.date_range)) {
-                reader.inspect(cell_id, acronym, *feature);
-                if (acronym != "M_QUAL" || data_quality) {
-                    const auto spatial_quality = acronym == "COALNE" ? coastline_quality(*feature, coastline_qualities) : 0;
-                    reader.read(acronym, *feature, spatial_quality);
+                light_relationships.observe(acronym, *feature);
+                const auto* geometry = feature->GetGeometryRef();
+                const bool paper_isogon = settings.paper_isogonics && acronym == "MAGVAR" &&
+                    geometry && geometry->getDimension() == 1 &&
+                    std::abs(number(*feature, "VALMAG").value_or(181)) <= 180;
+                reader.inspect(cell_id, acronym, *feature, paper_isogon);
+                if (!paper_isogon && (acronym != "M_QUAL" || data_quality)) {
+                    reader.read(acronym, *feature);
                 }
             }
         }
@@ -1768,6 +1940,8 @@ EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout,
         });
     }
     auto scene = std::move(reader).finish();
+    light_relationships.apply(scene.points, cell_id);
+    scene.origin = origin;
     scene.compilation_scale = static_cast<float>(metres_per_mm * 1000.0);
     return scene;
 }

@@ -13,11 +13,6 @@ struct Chart1Patterns;
 // GDAL S-57 preserves an explicitly empty numeric attribute with this sentinel.
 inline constexpr int s57_empty_number = 2'147'483'641;
 
-struct EncOrigin {
-    double longitude;
-    double latitude;
-};
-
 // An optional input/output layout for reading multiple cells in one projection.
 // Coverage geometries are in projected metres and encoded as WKB.
 struct EncCellLayout {

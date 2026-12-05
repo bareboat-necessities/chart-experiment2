@@ -3,6 +3,7 @@
 #include "portrayal_bundle.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <initializer_list>
 #include <iostream>
@@ -101,6 +102,103 @@ void expect_hydrography_symbols(chart::S101GeometryPortrayal& portrayal) {
     expect(portrayal, {0, 0, "OSPARE", {{"INFORM", "Wave farm"}}}, surface, {"PointInstruction:RENERG51"});
     expect(portrayal, {0, 0, "OSPARE", {{"INFORM", "Current farm"}}}, surface, {"PointInstruction:RENERG51"});
     expect(portrayal, {0, 0, "OSPARE", {}}, surface, {"PointInstruction:CTYARE51"});
+
+    expect(portrayal, {0, 0, "DEPCNT", {{"VALDCO", "5"}, {"QUAPOS", "4"}}}, curve,
+           {"SimpleLineStyle:dash,0.32,DEPCN"});
+    expect(portrayal, {0, 0, "DEPCNT", {{"VALDCO", "5"}}}, curve,
+           {"SimpleLineStyle:solid,0.32,DEPCN"});
+    expect(portrayal, {0, 0, "WRECKS", {{"QUAPOS", "4"}, {"WATLEV", "3"}, {"VALSOU", "40"}}}, surface,
+           {"LineInstruction:LOWACC41"});
+    expect(portrayal, {0, 0, "OBSTRN", {{"QUAPOS", "4"}, {"WATLEV", "3"}, {"VALSOU", "40"}}}, curve,
+           {"LineInstruction:LOWACC31"});
+    expect(portrayal, {0, 0, "SBDARE", {{"NATSUR", "4,1/9"}, {"NATQUA", "1,/"}}}, point,
+           {"TextInstruction:fS M/R"});
+    expect(portrayal, {0, 0, "SBDARE", {{"NATSUR", "(3:4,1,17)"}, {"NATQUA", "(3:1,,4)"}}}, surface,
+           {"TextInstruction:fS M bkSh"});
+    expect(portrayal, {0, 0, "SBDARE", {{"NATQUA", "10"}}}, point, {"TextInstruction:h"});
+    expect(portrayal, {0, 0, "CTNARE", {{"INFORM", "Discoloured water"}}}, surface,
+           {"PointInstruction:DSCWTR51"});
+    expect(portrayal, {0, 0, "CTNARE", {{"INFORM", "A different notice"}}}, surface,
+           {}, {"PointInstruction:DSCWTR51"});
+    expect(portrayal, {0, 0, "OBSTRN", {{"INFORM", "Active submarine volcano"}}}, point,
+           {"PointInstruction:VOLCANO01"});
+    expect(portrayal, {0, 0, "OBSTRN", {{"INFORM", "Submerged weir"}}}, curve,
+           {"SimpleLineStyle:solid,1.28,LANDF"});
+}
+
+void expect_helicopter_pilot(const std::filesystem::path& catalogue, chart::S101GeometryPortrayal& standard) {
+    chart::PortrayalSettings print_settings{};
+    print_settings.paper_annotations = true;
+    chart::S101GeometryPortrayal paper(catalogue, print_settings);
+    const chart::EncPoint helicopter{0, 0, "PILBOP", {{"CATPIL", "2"}}};
+    const chart::EncPoint vessel{0, 0, "PILBOP", {{"CATPIL", "1"}}};
+    expect(paper, helicopter, point, {"PointInstruction:PILBOP02", "TextInstruction:H"});
+    expect(paper, helicopter, surface, {"PointInstruction:PILBARE51", "TextInstruction:H"});
+    expect(paper, vessel, point, {"PointInstruction:PILBOP02"}, {"TextInstruction:H"});
+    expect(standard, helicopter, point, {"PointInstruction:PILBOP02"}, {"TextInstruction:H"});
+}
+
+void expect_paper_fog_and_virtual_ais(const std::filesystem::path& catalogue) {
+    chart::PortrayalAtlas atlas{};
+    atlas.catalogue = catalogue;
+    for (char32_t glyph = U' '; glyph <= U'~'; ++glyph) {
+        atlas.symbols.emplace(chart::chart1_glyph_name(glyph, false),
+                              chart::AtlasSymbol{8, 10, 4, 5, glyph / 256.0F, 0, 1, 1, 8});
+    }
+    const std::array names{"VATON00", "VATON01", "VATON07", "VATON12", "NEWOBJ01", "FOGSIG01", "RTPBCN02"};
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        atlas.symbols.emplace(names[index], chart::AtlasSymbol{8, 10, 4, 5, 0.5F + index / 16.0F, 0, 1, 1});
+    }
+    chart::EncScene scene{};
+    scene.points = {
+        {0, 0, "NEWOBJ", {{"CLSNAM", "Virtual AtoN, North Cardinal"}}},
+        {400, 0, "NEWOBJ", {{"CLSNAM", "Virtual AtoN, Port Lateral"}, {"PORTRAYAL_BUOYAGE_SYSTEM", "2"}}},
+        {800, 0, "NEWOBJ", {{"CLSNAM", "Virtual AtoN, Port Lateral"}}},
+        {1200, 0, "NEWOBJ", {{"CLSNAM", "Virtual AtoN, North Cardinal"}, {"SYMINS", "SY(VATON12)"}}},
+        {1600, 0, "NEWOBJ", {{"CLSNAM", "Other object"}}},
+        {2000, 0, "FOGSIG", {{"CATFOG", "3"}, {"SIGGRP", "(N)"}, {"SIGPER", "60"}, {"VALMXR", "2.5"}}},
+        {2400, 0, "FOGSIG", {{"CATFOG", "10"}, {"SIGGRP", "(1)"}, {"SIGPER", "15"}}},
+        {2400, 0, "FOGSIG", {{"CATFOG", "8"}, {"SIGGEN", "2"}}},
+        {2800, 0, "RTPBCN", {{"CATRTB", "2"}, {"SIGGRP", "(D)"}, {"RADWAL", "0.03-X,0.10-S"}}},
+    };
+    chart::PortrayalSettings settings{};
+    settings.paper_annotations = true;
+    std::vector<chart::SymbolInstance> symbols;
+    const auto stats = chart::portray(scene, atlas, symbols, settings, false);
+    if (stats.rule_errors || stats.missing_symbols || stats.mapped_points != scene.points.size()) {
+        throw std::runtime_error("Paper fog or virtual AIS features failed portrayal");
+    }
+
+    const auto expected_symbol = [&](std::string_view name, float x) {
+        const auto u = atlas.symbols.at(std::string(name)).u0;
+        return std::ranges::count_if(symbols, [&](const auto& symbol) { return symbol.x == x && symbol.u0 == u; });
+    };
+    if (expected_symbol("VATON01", 0) != 1 || expected_symbol("VATON07", 400) != 1 ||
+        expected_symbol("VATON00", 800) != 1 || expected_symbol("VATON12", 1200) != 1 ||
+        expected_symbol("VATON01", 1200) != 0 || expected_symbol("NEWOBJ01", 1600) != 1) {
+        throw std::runtime_error("Virtual AIS fallback misclassified CLSNAM or discarded SYMINS");
+    }
+    const auto caption = [&](float x) {
+        std::string letters;
+        for (const auto& symbol : symbols) {
+            if (symbol.x == x && symbol.u0 < 0.5F) letters += static_cast<char>(symbol.u0 * 256);
+        }
+        return letters;
+    };
+    // Text glyphs encode spaces as advances. The paper rows retain distinct
+    // signals at a shared coordinate, and the chart mode retains the pick glyph.
+    if (caption(2000) != "SIRENMo(N)60s2.5M" || caption(2400) != "HORN(1)15sWHIS" ||
+        caption(2800) != "RACON(D)") {
+        throw std::runtime_error("Unexpected paper signal caption " + caption(2000) + " / " +
+                                 caption(2400) + " / " + caption(2800));
+    }
+    settings.paper_annotations = false;
+    symbols.clear();
+    chart::portray(scene, atlas, symbols, settings, false);
+    if (!caption(2000).empty() || !caption(2800).empty() || expected_symbol("FOGSIG01", 2000) != 1 ||
+        expected_symbol("RTPBCN02", 2800) != 1) {
+        throw std::runtime_error("Paper signal caption affected chart mode");
+    }
 }
 
 } // namespace
@@ -110,7 +208,9 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("Pass the official S-101 portrayal catalogue ZIP");
     }
     expect_light_and_fog_symbols(argv[1]);
+    expect_paper_fog_and_virtual_ais(argv[1]);
     chart::S101GeometryPortrayal portrayal(argv[1], chart::PortrayalSettings{});
+    expect_helicopter_pilot(argv[1], portrayal);
     expect_hydrography_symbols(portrayal);
     expect(portrayal, {0, 0, "COALNE", {{"QUAPOS", "2"}}}, curve, {"LineInstruction:LOWACC21"});
     expect(portrayal, {0, 0, "COALNE", {}}, curve, {"SimpleLineStyle:solid,0.32,CSTLN"});

@@ -164,6 +164,43 @@ const MagneticVariation* unique_variation(const std::vector<const MagneticVariat
     return std::ranges::all_of(records, same_record) ? first : nullptr;
 }
 
+const MagneticVariation* nearest_variation(const std::vector<const MagneticVariation*>& points, EncOrigin location) {
+    std::vector<const MagneticVariation*> nearest;
+    double minimum = 2;
+    constexpr double tolerance = 1e-14;
+    for (const auto* record : points) {
+        const auto position = *record->position;
+        const auto latitude = std::sin((position.latitude - location.latitude) * degree / 2);
+        const auto longitude = std::sin((position.longitude - location.longitude) * degree / 2);
+        const auto distance = latitude * latitude + longitude * longitude *
+            std::cos(position.latitude * degree) * std::cos(location.latitude * degree);
+        if (distance < minimum - tolerance) {
+            nearest.clear();
+            minimum = distance;
+        }
+        if (std::abs(distance - minimum) <= tolerance) {
+            nearest.push_back(record);
+        }
+    }
+    return unique_variation(nearest);
+}
+
+void depth_conversion(cairo_t* context, double x, double y, double width) {
+    text(context, "Depth conversion", x, y, 8, width, false, true);
+    constexpr std::array<std::pair<std::string_view, double>, 3> units{{
+        {"m", 1}, {"ft", 0.3048}, {"fm", 1.8288}
+    }};
+    for (std::size_t row = 0; row < units.size(); ++row) {
+        const auto [label, metres] = units[row];
+        const auto baseline = y + 16 + 12 * row;
+        text(context, label, x, baseline, 8, 16);
+        for (int i = 0; i <= 4; ++i) {
+            text(context, number(i * 5 / metres, row == 0 ? 0 : 1),
+                 x + 40 + i * 39, baseline, 8, 36, true);
+        }
+    }
+}
+
 void scale_bar(cairo_t* context, double x, double y, double points_per_metre) {
     const double target = 136 / points_per_metre;
     const double magnitude = std::pow(10.0, std::floor(std::log10(target)));
@@ -263,16 +300,13 @@ void tidal_datum_diagram(cairo_t* context, double x, double y) {
 
 } // namespace
 
-void draw_pdf_chart_furniture(cairo_t* context, double chart_width, double chart_height,
-                              double points_per_metre, std::string_view title,
-                              std::span<const ChartFurnitureData> cells) {
+void draw_pdf_chart_furniture(cairo_t* context, double chart_width, double points_per_metre,
+                              std::string_view title, std::span<const ChartFurnitureData> cells,
+                              std::optional<EncOrigin> magnetic_point) {
     const double x = chart_width + pdf_furniture_margin;
     const double width = pdf_furniture_sidebar_width - 2 * pdf_furniture_margin;
     const double center = x + width / 2;
     ink(context);
-    cairo_set_line_width(context, 0.55);
-    cairo_rectangle(context, 0.5, 0.5, chart_width - 1, chart_height - 1);
-    cairo_stroke(context);
     const auto heading = cells.size() == 1 && !cells.front().cell_name.empty()
         ? std::string_view(cells.front().cell_name) : title;
     text(context, heading, x, 34, 18, width, false, true);
@@ -282,19 +316,21 @@ void draw_pdf_chart_furniture(cairo_t* context, double chart_width, double chart
     for (const auto& cell : cells) {
         for (const auto& candidate : cell.magnetic_variations) {
             records.push_back(&candidate);
-            if (candidate.is_point) points.push_back(&candidate);
+            if (candidate.position) points.push_back(&candidate);
         }
     }
     // A point rose describes the labeled location. Use a regional value only
     // when there are no points and the source supplies one unambiguous record.
-    const auto* variation = unique_variation(points);
-    if (points.empty() && records.size() == 1) {
+    const auto* variation = magnetic_point ? nearest_variation(points, *magnetic_point) : unique_variation(points);
+    if (!magnetic_point && points.empty() && records.size() == 1) {
         variation = records.front();
     }
     compass(context, center, 147, variation);
     if (!variation) {
-        text(context, records.empty() ? "Magnetic variation unavailable" : "Multiple magnetic variation records",
-             center, 249, 8, width, true);
+        const char* status = "Multiple magnetic variation records";
+        if (records.empty()) status = "Magnetic variation unavailable";
+        else if (magnetic_point) status = "No unique encoded magnetic point";
+        text(context, status, center, 249, 8, width, true);
     } else if (!variation->location.empty()) {
         text(context, variation->location, center, 249, 8, width, true);
     }
@@ -329,7 +365,8 @@ void draw_pdf_chart_furniture(cairo_t* context, double chart_width, double chart
     scale_bar(context, x + 12, 470, points_per_metre);
     text(context, "Scale at projection origin", x, 489, 7, width);
     text(context, "Depths shown in metres", x, 514, 8, width);
-    text(context, "Experimental chart export", x, 544, 8, width, false, true);
+    depth_conversion(context, x, 547, width);
+    text(context, "Experimental chart export", x, 625, 8, width, false, true);
 }
 
 void draw_pdf_furniture_reference(cairo_t* context) {
@@ -342,7 +379,7 @@ void draw_pdf_furniture_reference(cairo_t* context) {
     cairo_stroke(context);
 
     text(context, "A / B70   Compass and marginal notes", 31, 121, 13, 301, false, true);
-    const MagneticVariation example{-4.25, 2018, 8, {}};
+    const MagneticVariation example{-4.25, 2018, 8, {}, std::nullopt};
     compass(context, 172, 236, &example);
     text(context, "Outer ring true  ·  Inner ring magnetic", 172, 340, 8, 275, true);
     field(context, "Horizontal datum (positions)", "WGS 84", 31, 379, 287);

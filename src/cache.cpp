@@ -20,16 +20,17 @@ namespace fs = std::filesystem;
 namespace chart {
 namespace {
 
-constexpr std::array<char, 8> magic{'C', 'H', 'A', 'R', 'T', '2', '\0', '\4'};
+constexpr std::array<char, 8> magic{'C', 'H', 'A', 'R', 'T', '2', '\0', '\5'};
 using Checksum = std::array<unsigned char, 32>;
 using Counts = std::array<std::uint64_t, 4>;
 constexpr std::uint64_t max_cache_bytes = 512ULL * 1024 * 1024;
-constexpr std::uint64_t header_bytes = magic.size() + sizeof(ChartBounds) + sizeof(Counts);
+constexpr std::uint64_t header_bytes = magic.size() + sizeof(ChartBounds) + sizeof(EncOrigin) + sizeof(Counts);
 constexpr std::uint64_t minimum_feature_bytes = sizeof(ChartBounds) + sizeof(float) + sizeof(std::uint8_t) +
     5 * sizeof(std::uint32_t);
 static_assert(std::endian::native == std::endian::little);
 static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4);
 static_assert(sizeof(ChartBounds) == 16 && sizeof(ChartVertex) == 12 && sizeof(SymbolInstance) == 64);
+static_assert(std::numeric_limits<double>::is_iec559 && sizeof(EncOrigin) == 16);
 
 class Digest {
 public:
@@ -78,6 +79,7 @@ std::string hex_digest(const Checksum& bytes) {
 Checksum scene_checksum(const RenderScene& scene) {
     Digest digest;
     digest.append(&scene.bounds, sizeof(scene.bounds));
+    digest.append(&scene.origin, sizeof(scene.origin));
     const auto append = [&digest]<typename T>(const std::vector<T>& values) {
         const auto count = static_cast<std::uint64_t>(values.size());
         digest.append(&count, sizeof(count));
@@ -128,6 +130,10 @@ bool valid_bounds(const ChartBounds& bounds) {
     return std::isfinite(bounds.min_x) && std::isfinite(bounds.min_y) &&
            std::isfinite(bounds.max_x) && std::isfinite(bounds.max_y) &&
            bounds.max_x > bounds.min_x && bounds.max_y > bounds.min_y;
+}
+
+bool valid_origin(const EncOrigin& origin) {
+    return std::abs(origin.longitude) <= 180 && std::abs(origin.latitude) <= 90;
 }
 
 bool valid_feature(const FeatureInfo& feature) {
@@ -250,7 +256,8 @@ std::optional<RenderScene> read_scene_cache(const fs::path& file) {
     Counts counts{};
     RenderScene scene;
     if (!read(in, signature.data(), signature.size()) || signature != magic ||
-        !read(in, &scene.bounds) || !valid_bounds(scene.bounds) || !read(in, counts.data(), counts.size())) {
+        !read(in, &scene.bounds) || !valid_bounds(scene.bounds) ||
+        !read(in, &scene.origin) || !valid_origin(scene.origin) || !read(in, counts.data(), counts.size())) {
         return std::nullopt;
     }
     const auto minimum_bytes = minimum_scene_byte_count(counts);
@@ -284,7 +291,7 @@ std::optional<RenderScene> read_scene_cache(const fs::path& file) {
 void write_scene_cache(const fs::path& file, const RenderScene& scene) {
     const Counts counts{scene.triangles.size(), scene.lines.size(), scene.symbols.size(), scene.features.size()};
     const auto minimum_bytes = minimum_scene_byte_count(counts);
-    if (!valid_bounds(scene.bounds) || !minimum_bytes) {
+    if (!valid_bounds(scene.bounds) || !valid_origin(scene.origin) || !minimum_bytes) {
         throw std::runtime_error("chart scene exceeds its cache format limits");
     }
     auto remaining = max_cache_bytes - *minimum_bytes;
@@ -310,6 +317,7 @@ void write_scene_cache(const fs::path& file, const RenderScene& scene) {
         out.exceptions(std::ios::badbit | std::ios::failbit);
         write(out, magic.data(), magic.size());
         write(out, &scene.bounds);
+        write(out, &scene.origin);
         write(out, counts.data(), counts.size());
         write(out, scene.triangles.data(), scene.triangles.size());
         write(out, scene.lines.data(), scene.lines.size());

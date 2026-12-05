@@ -23,6 +23,8 @@ struct PortrayalSettings {
     bool chart_one{};
     std::optional<bool> data_quality;
     bool shallow_water_dangers{};
+    bool paper_isogonics{};
+    bool paper_annotations{};
     std::optional<PortrayalDateRange> date_range;
 };
 
