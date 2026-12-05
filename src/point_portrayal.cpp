@@ -1791,8 +1791,8 @@ MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
             const auto obstacles = light_description ? LightLabelObstacles{geometry.geographic_ray_end(),
                                                                             directional_flare}
                                                      : LightLabelObstacles{};
-            output.label_footprint(text_layer, first, order, -static_cast<float>(priority), light_description,
-                                   obstacles);
+            const bool movable = light_description || (chart1 && point.acronym == "DISMAR");
+            output.label_footprint(text_layer, first, order, -static_cast<float>(priority), movable, obstacles);
             if (location && light_description && drawn) {
                 ++location->descriptions;
             }

@@ -386,6 +386,10 @@ def main():
         rows.append((plot, width, height, load_reference(plot, args.reference_dir, reference_metadata, output)))
     check_variants(output)
     check_newobj_defaults(output)
+    port_text = execute(["pdftotext", "-layout", output / "pdf" / "plot-05.pdf", "-"])
+    port_labels = {line.strip() for line in port_text.splitlines()}
+    if not {"Distance mark", "Distance point with no mark"} <= port_labels:
+        raise RuntimeError("The port distance-mark labels overlap or are missing")
     make_contact_sheet(output)
     write_report(output, rows, args.revision, sha256(binary))
 

@@ -279,7 +279,12 @@ Style chart_one_style(const OGRFeature& feature, const Chart1Patterns* patterns)
             break;
         }
         const auto delimiter = instructions.find(';');
-        const auto instruction = instructions.substr(0, delimiter);
+        auto instruction = instructions.substr(0, delimiter);
+        // The 2014 Chart 1 exchange set appends look-up table record metadata
+        // to a few SYMINS geometry commands after their closing parenthesis.
+        if (const auto metadata = instruction.find(")\","); metadata != std::string_view::npos) {
+            instruction = instruction.substr(0, metadata + 1);
+        }
         if (instruction.starts_with("AC(") && instruction.ends_with(')')) {
             const auto args = instruction.substr(3, instruction.size() - 4);
             const auto comma = args.find(',');
