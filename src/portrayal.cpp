@@ -28,7 +28,6 @@ namespace {
 
 constexpr int atlas_width = 2048;
 constexpr int atlas_height_limit = 2048;
-constexpr int raster_pixels_per_mm = 8;
 constexpr int gutter = 2;
 constexpr std::size_t pixel_limit = atlas_width * atlas_height_limit * 4U;
 constexpr std::size_t archive_limit = 4U * 1024U * 1024U;
@@ -252,8 +251,8 @@ Raster rasterize(std::string name, const std::string& document, const std::strin
         !(viewbox.width > 0.0) || !(viewbox.height > 0.0)) {
         throw std::runtime_error("Unexpected physical dimensions in S-101 symbol: " + name);
     }
-    const double pixel_width = width.length * raster_pixels_per_mm;
-    const double pixel_height = height.length * raster_pixels_per_mm;
+    const double pixel_width = width.length * portrayal_raster_pixels_per_mm;
+    const double pixel_height = height.length * portrayal_raster_pixels_per_mm;
     const auto columns = static_cast<int>(std::ceil(pixel_width));
     const auto rows = static_cast<int>(std::ceil(pixel_height));
     Raster raster{std::move(name), columns, rows,
@@ -296,8 +295,8 @@ Raster rasterize(std::string name, const std::string& document, const std::strin
     return raster;
 }
 
-PortrayalAtlas pack_atlas(std::span<const std::uint8_t> archive) {
-    const auto entries = read_catalogue(archive, [](std::string_view name) {
+CatalogueSymbols read_symbols(std::span<const std::uint8_t> archive) {
+    auto entries = read_catalogue(archive, [](std::string_view name) {
         if (!name.starts_with(catalogue_prefix)) {
             return false;
         }
@@ -310,14 +309,27 @@ PortrayalAtlas pack_atlas(std::span<const std::uint8_t> archive) {
         throw std::runtime_error("Incomplete IHO S-101 atlas sources");
     }
 
-    std::vector<Raster> rasters;
-    rasters.reserve(atlas_entry_count);
-    for (const auto& [path, source] : entries) {
+    CatalogueSymbols symbols;
+    symbols.day_stylesheet = std::move(css->second);
+    symbols.svg.reserve(official_symbol_count);
+    for (auto& [path, source] : entries) {
         if (path.ends_with(".svg")) {
-            rasters.push_back(rasterize(std::filesystem::path(path).stem().string(), source, css->second));
+            if (!symbols.svg.emplace(std::filesystem::path(path).stem().string(), std::move(source)).second) {
+                throw std::runtime_error("Duplicate symbol name in IHO S-101 atlas sources");
+            }
         }
     }
-    for (auto& glyph : make_chart1_glyphs(raster_pixels_per_mm)) {
+    return symbols;
+}
+
+PortrayalAtlas pack_atlas(std::span<const std::uint8_t> archive) {
+    const auto symbols = read_symbols(archive);
+    std::vector<Raster> rasters;
+    rasters.reserve(atlas_entry_count);
+    for (const auto& [name, source] : symbols.svg) {
+        rasters.push_back(rasterize(name, source, symbols.day_stylesheet));
+    }
+    for (auto& glyph : make_chart1_glyphs(portrayal_raster_pixels_per_mm)) {
         Raster raster{chart1_glyph_name(glyph.code, glyph.magenta), glyph.width, glyph.height,
                       0, 0, std::move(glyph.rgba)};
         extend_transparent_colors(raster);
@@ -359,7 +371,7 @@ PortrayalAtlas pack_atlas(std::span<const std::uint8_t> archive) {
     atlas.image.rgba.resize(static_cast<std::size_t>(atlas_width * atlas_height * 4));
     const auto uv_x = [](int px) { return static_cast<float>(px) / atlas_width; };
     const auto uv_y = [=](int px) { return static_cast<float>(px) / static_cast<float>(atlas_height); };
-    constexpr float screen_size = portrayal_pixels_per_mm / raster_pixels_per_mm;
+    constexpr float screen_size = portrayal_pixels_per_mm / portrayal_raster_pixels_per_mm;
     for (std::size_t index = 0; index < rasters.size(); ++index) {
         const auto& raster = rasters[index];
         const auto location = locations[index];
@@ -564,6 +576,10 @@ std::unordered_map<std::string, std::string> load_catalogue_chart1_patterns(
         result.emplace(std::filesystem::path(name).stem().string(), contents);
     }
     return result;
+}
+
+CatalogueSymbols load_catalogue_symbols(const std::filesystem::path& path) {
+    return read_symbols(verified_archive(path));
 }
 
 } // namespace chart

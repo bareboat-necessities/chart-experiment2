@@ -37,6 +37,27 @@ run_and_record "$work_dir/noaa-cold.log" "$viewer" --cache-dir "$cache_dir" --ce
 grep -Fq 'Scene cache miss' "$work_dir/noaa-cold.log"
 grep -Fq ', 0 rule errors, 0 missing symbols)' "$work_dir/noaa-cold.log"
 
+check_vector_pdf() {
+    local name=$1 expected_label=$2
+    shift 2
+    local document="$work_dir/$name.pdf"
+    run_and_record "$work_dir/$name-export.log" env -u DISPLAY -u WAYLAND_DISPLAY \
+        VK_DRIVER_FILES="$work_dir/no-vulkan-driver.json" \
+        "$viewer" --cache-dir "$cache_dir" --offline --pdf "$document" "$@"
+
+    LC_ALL=C pdfinfo "$document" > "$work_dir/$name-info.log"
+    grep -Eq '^Pages:[[:space:]]+1[[:space:]]*$' "$work_dir/$name-info.log"
+    pdfimages -list "$document" > "$work_dir/$name-images.log"
+    awk 'NR > 2 && NF { print > "/dev/stderr"; has_images = 1 } END { exit has_images }' \
+        "$work_dir/$name-images.log"
+    pdftotext -layout "$document" "$work_dir/$name-text.log"
+    grep -Fiq "$expected_label" "$work_dir/$name-text.log"
+}
+
+check_vector_pdf full-chart 'ECDIS SYMBOLS' --chart1
+grep -Fq 'Scene cache hit S-57 Chart 1' "$work_dir/full-chart-export.log"
+check_vector_pdf depths-panel 'quality of data' --panel AA5C1HIO
+
 export XDG_RUNTIME_DIR="$work_dir/runtime"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 export SDL_VIDEODRIVER=x11

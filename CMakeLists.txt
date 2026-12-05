@@ -7,7 +7,7 @@ find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
 find_package(Vulkan REQUIRED)
 find_program(GLSLANG_VALIDATOR glslangValidator REQUIRED)
 pkg_check_modules(CHART_DEPS REQUIRED IMPORTED_TARGET
-    gdal>=3.6 geos>=3.10 sdl2 libcurl libarchive librsvg-2.0 lua5.4 libxml-2.0)
+    gdal>=3.6 geos>=3.10 sdl2 libcurl libarchive librsvg-2.0 cairo-pdf lua5.4 libxml-2.0)
 
 set(SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 foreach(SHADER chart.vert chart.frag symbol.vert symbol.frag)
@@ -25,7 +25,7 @@ add_custom_target(chart-shaders DEPENDS ${SHADER_BINARIES})
 add_executable(chart-experiment2
     src/main.cpp src/cache.cpp src/download.cpp src/enc.cpp src/chart1_scene.cpp
     src/portrayal.cpp src/point_portrayal.cpp src/chart1_instructions.cpp src/chart1_patterns.cpp
-    src/vulkan_viewer.cpp)
+    src/pdf_export.cpp src/pdf_symbols.cpp src/vulkan_viewer.cpp)
 add_dependencies(chart-experiment2 chart-shaders)
 target_compile_features(chart-experiment2 PRIVATE cxx_std_20)
 set_target_properties(chart-experiment2 PROPERTIES CXX_EXTENSIONS OFF)

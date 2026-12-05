@@ -1,0 +1,220 @@
+#include "pdf_export.hpp"
+
+#include "pdf_symbols.hpp"
+#include "scene.hpp"
+
+#include <cairo-pdf.h>
+#include <cairo.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <unistd.h>
+
+namespace chart {
+namespace {
+
+constexpr double points_per_display_pixel = 72.0 / 96.0;
+constexpr double metres_per_point = 0.0254 / 72.0;
+constexpr double longest_page_side = 1275.0;
+constexpr double shortest_page_side = 144.0;
+constexpr double margin = 18.0;
+
+class PdfFile {
+public:
+    explicit PdfFile(const std::filesystem::path& destination) {
+        auto pattern = destination.string() + ".XXXXXX";
+        const auto descriptor = mkstemp(pattern.data());
+        if (descriptor < 0) {
+            throw std::system_error(errno, std::generic_category(), "Create PDF " + destination.string());
+        }
+        temporary_ = std::move(pattern);
+        file_ = fdopen(descriptor, "wb");
+        if (!file_) {
+            const auto error = errno;
+            close(descriptor);
+            remove_temporary();
+            throw std::system_error(error, std::generic_category(), "Open PDF " + destination.string());
+        }
+    }
+
+    ~PdfFile() {
+        if (file_) {
+            std::fclose(file_);
+        }
+        remove_temporary();
+    }
+
+    PdfFile(const PdfFile&) = delete;
+    PdfFile& operator=(const PdfFile&) = delete;
+
+    static cairo_status_t write(void* file, const unsigned char* bytes, unsigned count) {
+        const auto written = std::fwrite(bytes, 1, count, static_cast<PdfFile*>(file)->file_);
+        return written == count ? CAIRO_STATUS_SUCCESS : CAIRO_STATUS_WRITE_ERROR;
+    }
+
+    void publish(const std::filesystem::path& destination) {
+        const int result = std::fclose(file_);
+        file_ = nullptr;
+        if (result != 0) {
+            throw std::system_error(errno, std::generic_category(), "Write PDF " + destination.string());
+        }
+        std::filesystem::rename(temporary_, destination);
+    }
+
+private:
+    void remove_temporary() const noexcept {
+        std::error_code ignored;
+        std::filesystem::remove(temporary_, ignored);
+    }
+
+    std::filesystem::path temporary_;
+    std::FILE* file_{};
+};
+
+void check_cairo(cairo_status_t status) {
+    if (status != CAIRO_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string("Generate vector PDF: ") + cairo_status_to_string(status));
+    }
+}
+
+struct Page {
+    double width;
+    double height;
+    double scale;
+    double origin_x;
+    double origin_y;
+
+    double x(double world_x) const { return origin_x + world_x * scale; }
+    double y(double world_y) const { return origin_y - world_y * scale; }
+};
+
+Page fit_page(const ChartBounds& bounds) {
+    const auto width = static_cast<double>(bounds.max_x) - bounds.min_x;
+    const auto height = static_cast<double>(bounds.max_y) - bounds.min_y;
+    if (!std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0) {
+        throw std::runtime_error("Cannot export a chart with invalid bounds");
+    }
+    const double scale = (longest_page_side - 2.0 * margin) / std::max(width, height);
+    const auto page_width = std::max(shortest_page_side, width * scale + 2.0 * margin);
+    const auto page_height = std::max(shortest_page_side, height * scale + 2.0 * margin);
+    const auto center_x = static_cast<double>(bounds.min_x) + width / 2.0;
+    const auto center_y = static_cast<double>(bounds.min_y) + height / 2.0;
+    return {page_width, page_height, scale, page_width / 2.0 - center_x * scale,
+            page_height / 2.0 + center_y * scale};
+}
+
+void set_color(cairo_t* context, std::uint32_t rgba_color) {
+    const auto channel = [rgba_color](unsigned int shift) {
+        return static_cast<double>((rgba_color >> shift) & 0xffU) / 255.0;
+    };
+    cairo_set_source_rgba(context, channel(0), channel(8), channel(16), channel(24));
+}
+
+void draw_triangles(cairo_t* context, const Page& page, const std::vector<ChartVertex>& vertices) {
+    for (std::size_t index = 0; index < vertices.size();) {
+        const auto color = vertices[index].color;
+        set_color(context, color);
+        do {
+            const auto& a = vertices[index];
+            const auto& b = vertices[index + 1];
+            const auto& c = vertices[index + 2];
+            const auto winding = (static_cast<double>(b.x) - a.x) * (static_cast<double>(c.y) - a.y) -
+                                 (static_cast<double>(b.y) - a.y) * (static_cast<double>(c.x) - a.x);
+            const auto& second = winding < 0 ? c : b;
+            const auto& third = winding < 0 ? b : c;
+            cairo_move_to(context, page.x(a.x), page.y(a.y));
+            cairo_line_to(context, page.x(second.x), page.y(second.y));
+            cairo_line_to(context, page.x(third.x), page.y(third.y));
+            cairo_close_path(context);
+            index += 3;
+        } while (index < vertices.size() && vertices[index].color == color);
+        // Combine adjacent faces to avoid hairline seams along shared triangle edges.
+        cairo_fill(context);
+    }
+}
+
+void draw_lines(cairo_t* context, const Page& page, const std::vector<ChartVertex>& vertices) {
+    cairo_set_line_width(context, points_per_display_pixel);
+    for (std::size_t index = 0; index < vertices.size();) {
+        const auto color = vertices[index].color;
+        set_color(context, color);
+        do {
+            const auto& a = vertices[index];
+            const auto& b = vertices[index + 1];
+            cairo_move_to(context, page.x(a.x), page.y(a.y));
+            cairo_line_to(context, page.x(b.x), page.y(b.y));
+            index += 2;
+        } while (index < vertices.size() && vertices[index].color == color);
+        cairo_stroke(context);
+    }
+}
+
+void draw_symbols(cairo_t* context, const Page& page, const std::vector<SymbolInstance>& instances,
+                  const PortrayalAtlas& atlas) {
+    if (instances.empty()) {
+        return;
+    }
+    PdfSymbols symbols(atlas);
+    const double scale_denominator = 1.0 / (page.scale * metres_per_point);
+    for (const auto& instance : instances) {
+        if (instance.max_scale > 0.0F && scale_denominator > instance.max_scale) {
+            continue;
+        }
+        double scale = points_per_display_pixel;
+        if (instance.world_units_per_pixel != 0.0F) {
+            const auto world_scale = std::abs(instance.world_units_per_pixel) * page.scale;
+            scale = instance.world_units_per_pixel < 0 ? std::min(world_scale, scale) : world_scale;
+        }
+        cairo_save(context);
+        cairo_translate(context, page.x(instance.x), page.y(instance.y));
+        cairo_rotate(context, instance.rotation);
+        cairo_scale(context, scale, scale);
+        cairo_translate(context, -instance.anchor_x, -instance.anchor_y);
+        symbols.draw(context, instance);
+        cairo_restore(context);
+    }
+}
+
+} // namespace
+
+void export_pdf(const std::filesystem::path& destination, const RenderScene& scene,
+                const PortrayalAtlas& atlas, std::string_view title) {
+    if (scene.triangles.size() % 3 != 0 || scene.lines.size() % 2 != 0) {
+        throw std::runtime_error("Cannot export an incomplete chart geometry batch");
+    }
+    const auto page = fit_page(scene.bounds);
+    PdfFile file(destination);
+    {
+        using Surface = std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)>;
+        using Context = std::unique_ptr<cairo_t, decltype(&cairo_destroy)>;
+        const Surface surface(cairo_pdf_surface_create_for_stream(PdfFile::write, &file, page.width, page.height),
+                              &cairo_surface_destroy);
+        check_cairo(cairo_surface_status(surface.get()));
+        const std::string document_title(title);
+        cairo_pdf_surface_set_metadata(surface.get(), CAIRO_PDF_METADATA_TITLE, document_title.c_str());
+        cairo_pdf_surface_set_metadata(surface.get(), CAIRO_PDF_METADATA_CREATOR, "chart-experiment2");
+        const Context context(cairo_create(surface.get()), &cairo_destroy);
+        check_cairo(cairo_status(context.get()));
+
+        set_color(context.get(), rgba(147, 174, 187));
+        cairo_paint(context.get());
+        draw_triangles(context.get(), page, scene.triangles);
+        draw_lines(context.get(), page, scene.lines);
+        draw_symbols(context.get(), page, scene.symbols, atlas);
+
+        cairo_show_page(context.get());
+        check_cairo(cairo_status(context.get()));
+        cairo_surface_finish(surface.get());
+        check_cairo(cairo_surface_status(surface.get()));
+    }
+    file.publish(destination);
+}
+
+} // namespace chart

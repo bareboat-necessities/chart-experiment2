@@ -10,7 +10,7 @@ Use the same dependencies on amd64 PCs and 64-bit Raspberry Pi 4 or 5 desktops. 
 
 ```sh
 sudo apt install build-essential ca-certificates cmake fonts-dejavu-mono ninja-build pkg-config glslang-tools \
-  libarchive-dev libcurl4-openssl-dev libgdal-dev libgeos-dev liblua5.4-dev \
+  libarchive-dev libcairo2-dev libcurl4-openssl-dev libgdal-dev libgeos-dev liblua5.4-dev \
   librsvg2-dev libsdl2-dev libssl-dev libvulkan-dev libxml2-dev mesa-vulkan-drivers vulkan-tools
 
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -60,6 +60,15 @@ Keep a local `.000` beside its numbered updates `.001`, `.002`, and so on. GDAL 
 | `AA5C1QO2` | Buoy and beacon topmarks |
 | `AA5C1WOO` | Colour test diagram |
 
+## Export a vector PDF
+
+```sh
+./build/chart-experiment2 --pdf chart-1.pdf
+./build/chart-experiment2 --panel AA5C1HIO --pdf depths-and-currents.pdf
+```
+
+The exporter fits the selected chart to one page and draws vector chart geometry, the original S-101 SVG symbols and the chart text. It uses the same day palette and the same chart cache as the Vulkan viewer. Add `--offline` to export using previously downloaded sources and catalogue files. Export works without a desktop session.
+
 ## Preprocessing and rendering
 
 1. Download the selected exchange set over HTTPS. A local source works with the same ingestion pipeline.
@@ -75,4 +84,4 @@ Sources, the atlas, and compiled scenes live under `$XDG_CACHE_HOME/chart-experi
 
 This viewer provides an experimental DAY portrayal using S-101 symbols. General S-57 areas and lines use a subset of the DAY palette and simplified strokes. Sectored lights use local flares. The preprocessing log reports unsupported point objects and missing symbol IDs. Use approved systems for navigation.
 
-The GitHub Actions workflow builds on Debian Trixie amd64 and arm64. It checks the downloads, offline cache reuse, SPIR-V, and Vulkan presentation under Mesa Lavapipe. Run the same smoke test locally with `bash tests/smoke.sh build/chart-experiment2` after installing `xvfb`, `xauth` and `vulkan-validationlayers`.
+The GitHub Actions workflow builds on Debian Trixie amd64 and arm64. It checks the downloads, offline cache reuse, vector PDF export, SPIR-V, and Vulkan presentation under Mesa Lavapipe. Run the same smoke test locally with `bash tests/smoke.sh build/chart-experiment2` after installing `poppler-utils`, `xvfb`, `xauth` and `vulkan-validationlayers`.

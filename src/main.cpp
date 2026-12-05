@@ -3,6 +3,7 @@
 #include "chart1_scene.hpp"
 #include "download.hpp"
 #include "enc.hpp"
+#include "pdf_export.hpp"
 #include "portrayal.hpp"
 #include "vulkan_viewer.hpp"
 
@@ -44,6 +45,7 @@ struct Options {
     fs::path cache;
     fs::path catalogue;
     fs::path chart1_archive;
+    fs::path pdf;
     bool refresh{};
     bool offline{};
     bool prepare_only{};
@@ -69,6 +71,7 @@ Options
   --offline             Use previously downloaded archives
   --refresh             Retrieve a fresh copy of the selected remote chart
   --prepare-only        Build or check the cache without opening a window
+  --pdf FILE            Export the selected chart as a vector PDF and exit
   --frames N            Close after N presented frames
   -h, --help            Show this help
 )";
@@ -124,6 +127,8 @@ Options parse_options(int argc, char** argv) {
             options.refresh = true;
         } else if (arg == "--prepare-only") {
             options.prepare_only = true;
+        } else if (arg == "--pdf") {
+            options.pdf = value();
         } else if (arg == "--frames") {
             const auto count = value();
             const auto [end, error] = std::from_chars(count.data(), count.data() + count.size(), options.frames);
@@ -143,6 +148,9 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.refresh && options.offline) {
         throw std::invalid_argument("--offline and --refresh are mutually exclusive");
+    }
+    if (!options.pdf.empty() && (options.prepare_only || options.list_panels || options.frames != 0)) {
+        throw std::invalid_argument("--pdf is mutually exclusive with --prepare-only, --list-panels and --frames");
     }
     if (!options.help && options.cache.empty()) {
         options.cache = default_cache_directory();
@@ -253,14 +261,17 @@ int run(const Options& options) {
         }
         write_scene_cache(cache_file, scene);
     }
-    scene.atlas = std::move(atlas.image);
     const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started);
     std::cout << id << " ready in " << duration.count() << " ms (" << cells.size()
               << (cells.size() == 1 ? " cell, " : " cells, ") << scene.triangles.size() / 3
               << " triangles, " << scene.lines.size() / 2 << " line segments, " << scene.symbols.size()
               << " symbol instances)\n" << std::flush;
-    if (!options.prepare_only) {
+    if (!options.pdf.empty()) {
+        export_pdf(options.pdf, scene, atlas, id);
+        std::cout << "Wrote vector PDF " << options.pdf.string() << '\n';
+    } else if (!options.prepare_only) {
+        scene.atlas = std::move(atlas.image);
         ViewerOptions viewer;
         viewer.shader_directory = shader_directory();
         viewer.title = "Chart Experiment 2 | " + id + " | Display experiment";

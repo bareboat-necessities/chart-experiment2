@@ -170,7 +170,7 @@ std::vector<Chart1Glyph> make_chart1_glyphs(int raster_pixels_per_mm) {
     const Surface font_surface(cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1), cairo_surface_destroy);
     const Context font_context(cairo_create(font_surface.get()), cairo_destroy);
     check_cairo(cairo_status(font_context.get()));
-    cairo_select_font_face(font_context.get(), "DejaVu Sans Mono", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_select_font_face(font_context.get(), chart1_font_family, CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
     const auto body_pixels = static_cast<double>(chart1_reference_text_mm) * raster_pixels_per_mm;
     cairo_set_font_size(font_context.get(), body_pixels);
     cairo_font_extents_t font{};
@@ -214,9 +214,9 @@ std::vector<Chart1Glyph> make_chart1_glyphs(int raster_pixels_per_mm) {
             auto magenta = glyph;
             magenta.magenta = true;
             for (std::size_t pixel = 0; pixel < magenta.rgba.size(); pixel += 4) {
-                magenta.rgba[pixel] = 0xC0;
-                magenta.rgba[pixel + 1] = 0x45;
-                magenta.rgba[pixel + 2] = 0xD1;
+                magenta.rgba[pixel] = chart1_magenta_red;
+                magenta.rgba[pixel + 1] = chart1_magenta_green;
+                magenta.rgba[pixel + 2] = chart1_magenta_blue;
             }
             glyphs.push_back(std::move(magenta));
         }

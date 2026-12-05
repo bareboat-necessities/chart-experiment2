@@ -8,6 +8,10 @@
 namespace chart {
 
 inline constexpr float chart1_reference_text_mm = 3.51F;
+inline constexpr char chart1_font_family[] = "DejaVu Sans Mono";
+inline constexpr std::uint8_t chart1_magenta_red = 0xC0;
+inline constexpr std::uint8_t chart1_magenta_green = 0x45;
+inline constexpr std::uint8_t chart1_magenta_blue = 0xD1;
 
 struct Chart1PointInstruction {
     std::string symbol;
