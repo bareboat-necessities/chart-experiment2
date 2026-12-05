@@ -507,6 +507,12 @@ Style expand_catalogue_commands(const Chart1Patterns& patterns, std::span<const 
             const auto verb = take_token(argument, ':');
             if (verb == "ColorFill") {
                 result.fill = chart_one_color(take_token(argument, ','), &patterns);
+                const auto transparency = numeric_token(argument);
+                if (result.fill && transparency && *transparency > 0.0 && *transparency <= 1.0) {
+                    // S-100 expresses transparency, with zero denoting an opaque fill.
+                    const auto alpha = static_cast<Color>(std::lround(255.0 * (1.0 - *transparency)));
+                    result.fill = (result.fill & 0x00ff'ffffU) | (alpha << 24U);
+                }
             } else if (verb == "AreaFillReference") {
                 const auto fill = take_token(argument, ',');
                 if (fill != "DIAMOND1" || shallow_pattern) {

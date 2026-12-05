@@ -106,6 +106,12 @@ if [ -n "$corrected_archive" ]; then
     grep -Fq '(14 cells,' "$work_dir/corrected-chart-export.log"
 fi
 check_vector_pdf depths-panel 'quality of data' --panel AA5C1HIO
+check_vector_pdf depths-paper 'Magnetic variation unavailable' --panel AA5C1HIO --pdf-layout paper
+grep -Fq 'Sounding datum (depths)' "$work_dir/depths-paper-text.log"
+if grep -Fq 'MAGNETIC' "$work_dir/depths-paper-text.log"; then
+    printf '%s\n' 'The paper layout drew a magnetic ring without encoded magnetic variation' >&2
+    exit 1
+fi
 check_vector_pdf depths-two-shades 'quality of data' --panel AA5C1HIO --depth-shades 2
 check_portrayals_differ depths-panel depths-two-shades 'Two- and four-shade depth areas' 500
 check_vector_pdf depths-low-safety 'quality of data' --panel AA5C1HIO --safety-depth 3

@@ -90,7 +90,7 @@ jobs:
 
           tag=chart-pdfs
           cd "$RUNNER_TEMP/chart1-review/downloads"
-          files=(s57-chart-1.pdf ecdis-chart-1.pdf chart-1-pdfs.zip)
+          files=(s57-chart-1.pdf ecdis-chart-1.pdf chart-no-1-furniture.pdf chart-1-pdfs.zip)
           for file in "${files[@]}"; do test -s "$file"; done
 
           notes=$(mktemp)
@@ -99,7 +99,8 @@ jobs:
 
           - **s57-chart-1.pdf** contains all 14 cells on one vector sheet.
           - **ecdis-chart-1.pdf** contains the 14 numbered plots, the buoyage directions detail and the Day, Dusk and Night colour tests.
-          - **chart-1-pdfs.zip** contains the individual vector plots, the composite and the source manifest.
+          - **chart-no-1-furniture.pdf** contains the paper compass rose and datum examples, including a chart drawn from the IHO ENC data.
+          - **chart-1-pdfs.zip** contains the individual vector plots, the composite, chart furniture examples and the source manifest.
 
           Renderer revision [$GITHUB_SHA]($GITHUB_SERVER_URL/$GH_REPO/commit/$GITHUB_SHA). [Render checks and artifact]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID).
           EOF

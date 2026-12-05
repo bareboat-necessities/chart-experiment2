@@ -27,6 +27,7 @@ SOURCE_SHA256 = "727a6e896c929ba14cb4caf26acedd765684d7649ac475f40697910a6f2b8c8
 SOURCE_README = "ENC_ROOT/README.TXT"
 S64_URL = "https://iho.int/uploads/user/pubs/standards/s-64/S-64%20Ed%203.0.3_EN_Clean_Final.pdf#page=220"
 RASTER_DPI = 120
+FURNITURE_PDFS = ("furniture-reference", "chart1-paper-example")
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,14 @@ def check_source(archive, output):
         (output / "source-readme.txt").write_text(readme.replace("\r\n", "\n"), encoding="utf-8")
 
 
+def check_single_vector_page(pdf):
+    info = execute(["pdfinfo", pdf])
+    if not re.search(r"^Pages:\s+1\s*$", info, flags=re.MULTILINE):
+        raise RuntimeError(f"{pdf.name} does not have exactly one page")
+    if len(execute(["pdfimages", "-list", pdf]).splitlines()) != 2:
+        raise RuntimeError(f"{pdf.name} contains raster images")
+
+
 def render_plot(plot, viewer, output):
     stem = plot.name
     pdf = output / "pdf" / f"{stem}.pdf"
@@ -144,16 +153,34 @@ def render_plot(plot, viewer, output):
     # Preprocessing counters are absent when a scene is reused from the cache.
     if re.search(r"\b[1-9]\d* (?:unsupported points|rule errors|missing symbols|fallback geometries)\b", diagnostics):
         raise RuntimeError(f"{stem} reported incomplete portrayal in the corrected fixture; see {log}")
-    info = execute(["pdfinfo", pdf])
-    if not re.search(r"^Pages:\s+1\s*$", info, flags=re.MULTILINE):
-        raise RuntimeError(f"{pdf.name} does not have exactly one page")
-    if len(execute(["pdfimages", "-list", pdf]).splitlines()) != 2:
-        raise RuntimeError(f"{pdf.name} contains raster images")
+    check_single_vector_page(pdf)
     execute(["pdftoppm", "-r", RASTER_DPI, "-singlefile", "-png", pdf, png.with_suffix("")])
     with Image.open(png) as image:
         if all(low == high for low, high in image.convert("RGB").getextrema()):
             raise RuntimeError(f"{png.name} is blank")
         return image.width, image.height
+
+
+def render_furniture(viewer, output):
+    reference, paper = FURNITURE_PDFS
+    examples = (
+        (reference, [viewer[0], "--pdf-layout", "furniture-reference"],
+         ("VAR 4°15′ W (2018)", "8′ E", "MLLW (chart datum)", "Charted depth", "Drying height")),
+        (paper, [*viewer, *BASE_SETTINGS, "--panel", "AA5C1AB1", "--pdf-scale", "14000",
+                 "--pdf-layout", "paper"],
+         ("VAR 2° E (2007)", "7′ E", "15.117110° N, 5.126897° W", "WGS 84", "Lowest low water",
+          "Higher high water large tide", "Print scale 1:14000")),
+    )
+    for name, command, labels in examples:
+        pdf = output / "pdf" / f"{name}.pdf"
+        png = output / "png" / name
+        execute([*command, "--pdf", pdf], output / "logs" / f"{name}.log")
+        check_single_vector_page(pdf)
+        text = " ".join(execute(["pdftotext", "-enc", "UTF-8", "-layout", pdf, "-"]).split())
+        for label in labels:
+            if label not in text:
+                raise RuntimeError(f"{pdf.name} is missing vector text {label!r}")
+        execute(["pdftoppm", "-r", RASTER_DPI, "-singlefile", "-png", pdf, png])
 
 
 def check_variants(output):
@@ -281,7 +308,8 @@ def write_report(output, rows, revision, binary_sha):
         "and the full composite. Each candidate consists "
         "of a vector PDF and a 120 DPI PNG rasterized from that PDF. The checks confirm the cell counts, "
         "distinct buoy styles and palettes, the scale-dependent buoyage directions, "
-        "and the default NEWOBJ examples in plot 3."
+        "and the default NEWOBJ examples in plot 3. Two supplementary vector pages exercise the "
+        "NOAA-style compass rose and datum diagram, and the same paper layout with encoded Chart 1 data."
     )
     review = (
         f"{reference_count} external reference PNGs were supplied for review. "
@@ -349,6 +377,7 @@ plot 6 enables data quality and shallow-water hatching, and plot 13 enables isol
 Experiment 2 has no independent switches for S-52 display category, text groups, unknown objects and
 information or document highlights. The renders use the viewer’s built-in Chart 1 behavior for those items.</p>
 <p><a href="contact-sheet.png">Contact sheet</a> · <a href="manifest.tsv">Manifest</a> ·
+<a href="downloads/chart-no-1-furniture.pdf">Compass rose and chart datum examples</a> ·
 <a href="source-readme.txt">Corrected exchange set README</a> ·
 <a href="{SOURCE_URL}">IHO source ZIP</a> · <a href="{S64_URL}">IHO comparison procedure</a></p>
 <p>Revision <code>{html.escape(revision)}</code><br>
@@ -373,8 +402,10 @@ def make_pdf_downloads(output, revision):
     if len(execute(["pdfimages", "-list", booklet]).splitlines()) != 2:
         raise RuntimeError("The ECDIS Chart 1 booklet contains raster images")
 
+    furniture = [output / "pdf" / f"{name}.pdf" for name in FURNITURE_PDFS]
+    execute(["pdfunite", *furniture, downloads / "chart-no-1-furniture.pdf"])
     with zipfile.ZipFile(downloads / "chart-1-pdfs.zip", "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-        for path in (*plots, output / "manifest.tsv", output / "source-readme.txt"):
+        for path in (*plots, *furniture, output / "manifest.tsv", output / "source-readme.txt"):
             bundle.write(path, path.relative_to(output))
         bundle.writestr("provenance.txt", f"Renderer revision: {revision}\n"
                         f"IHO exchange set: {SOURCE_URL}\nExchange set SHA-256: {SOURCE_SHA256}\n")
@@ -427,6 +458,7 @@ def main():
     check_variants(output)
     check_newobj_defaults(output)
     check_buoyage_directions(output)
+    render_furniture(viewer, output)
     port_text = execute(["pdftotext", "-layout", output / "pdf" / "plot-05.pdf", "-"])
     port_labels = {line.strip() for line in port_text.splitlines()}
     if not {"Distance mark", "Distance point with no mark"} <= port_labels:

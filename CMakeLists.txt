@@ -25,7 +25,8 @@ add_custom_target(chart-shaders DEPENDS ${SHADER_BINARIES})
 add_executable(chart-experiment2
     src/main.cpp src/cache.cpp src/download.cpp src/enc.cpp src/chart1_scene.cpp src/feature_info.cpp src/safety_edges.cpp
     src/portrayal.cpp src/point_portrayal.cpp src/chart1_instructions.cpp src/chart1_patterns.cpp
-    src/palette.cpp src/portrayal_dates.cpp src/pdf_export.cpp src/pdf_symbols.cpp src/vulkan_viewer.cpp)
+    src/palette.cpp src/portrayal_dates.cpp src/pdf_export.cpp src/pdf_symbols.cpp
+    src/pdf_chart_furniture.cpp src/chart_furniture_data.cpp src/vulkan_viewer.cpp)
 add_dependencies(chart-experiment2 chart-shaders)
 target_compile_features(chart-experiment2 PRIVATE cxx_std_20)
 set_target_properties(chart-experiment2 PROPERTIES CXX_EXTENSIONS OFF)

@@ -64,27 +64,32 @@ constexpr std::pair<std::string_view, const char*> geometry_codes[]{
     {"BRIDGE", "Bridge"},
     {"CANALS", "Canal"}, {"CAUSWY", "Causeway"}, {"CBLARE", "CableArea"},
     {"CBLOHD", "CableOverhead"}, {"CBLSUB", "CableSubmarine"},
-    {"COALNE", "Coastline"}, {"CONVYR", "Conveyor"}, {"DAMCON", "Dam"},
+    {"COALNE", "Coastline"}, {"CONVYR", "Conveyor"}, {"CONZNE", "ContiguousZone"},
+    {"COSARE", "ContinentalShelfArea"}, {"CUSZNE", "CustomZone"}, {"DAMCON", "Dam"},
     {"DEPCNT", "DepthContour"}, {"DEPARE", "DepthArea"}, {"DOCARE", "DockArea"},
     {"DRGARE", "DredgedArea"}, {"DRYDOC", "DryDock"}, {"DWRTCL", "DeepWaterRouteCentreline"},
     {"DWRTPT", "DeepWaterRoutePart"},
     {"DYKCON", "Dyke"},
-    {"FAIRWY", "Fairway"}, {"FERYRT", "FerryRoute"}, {"FLODOC", "FloatingDock"}, {"FSHGRD", "FishingGround"},
+    {"EXEZNE", "ExclusiveEconomicZone"}, {"FAIRWY", "Fairway"}, {"FERYRT", "FerryRoute"},
+    {"FLODOC", "FloatingDock"}, {"FNCLNE", "FenceWall"}, {"FSHGRD", "FishingGround"},
+    {"FSHZNE", "FisheryZone"}, {"HRBARE", "HarbourAreaAdministrative"}, {"ICEARE", "IceArea"},
     {"ISTZNE", "InshoreTrafficZone"}, {"LAKARE", "Lake"}, {"LOKBSN", "LockBasin"},
     {"M_QUAL", "QualityOfBathymetricData"},
-    {"NAVLNE", "NavigationLine"},
-    {"PIPARE", "SubmarinePipelineArea"}, {"PIPOHD", "PipelineOverhead"}, {"PIPSOL", "PipelineSubmarineOnLand"},
+    {"NAVLNE", "NavigationLine"}, {"OILBAR", "OilBarrier"},
+    {"OSPARE", "OffshoreProductionArea"}, {"PIPARE", "SubmarinePipelineArea"},
+    {"PIPOHD", "PipelineOverhead"}, {"PIPSOL", "PipelineSubmarineOnLand"},
     {"PONTON", "Pontoon"},
     {"RADLNE", "RadarLine"}, {"RADRNG", "RadarRange"}, {"RAILWY", "Railway"},
     {"RCRTCL", "RecommendedRouteCentreline"}, {"RECTRC", "RecommendedTrack"}, {"RIVERS", "River"}, {"ROADWY", "Road"},
-    {"RUNWAY", "Runway"}, {"SLOTOP", "SlopeTopline"},
+    {"RUNWAY", "Runway"}, {"SLOTOP", "SlopeTopline"}, {"STSLNE", "StraightTerritorialSeaBaseline"},
+    {"TESARE", "TerritorialSeaArea"},
     {"TSEZNE", "SeparationZoneOrLine"}, {"TSSBND", "TrafficSeparationSchemeBoundary"},
     {"TSSCRS", "TrafficSeparationSchemeCrossing"},
     {"TSSLPT", "TrafficSeparationSchemeLanePart"}, {"TSSRON", "TrafficSeparationSchemeRoundabout"},
     {"TUNNEL", "Tunnel"}, {"TWRTPT", "TwoWayRoutePart"}, {"UNSARE", "UnsurveyedArea"},
 };
 
-enum class ValueKind { integer, list, scaled, text, radar_conspicuous };
+enum class ValueKind { integer, list, scaled, text_list, radar_conspicuous };
 
 struct Attribute {
     std::string_view source;
@@ -113,7 +118,7 @@ constexpr Attribute attributes[]{
     {"CATVEG", "categoryOfVegetation", ValueKind::list}, {"CATWRK", "categoryOfWreck", ValueKind::integer},
     {"CAT_TS", "categoryOfTidalStream", ValueKind::integer},
     {"COLOUR", "colour", ValueKind::list}, {"COLPAT", "colourPattern", ValueKind::list},
-    {"COMCHA", "communicationChannel", ValueKind::text}, {"CONDTN", "condition", ValueKind::integer},
+    {"COMCHA", "communicationChannel", ValueKind::text_list}, {"CONDTN", "condition", ValueKind::integer},
     {"CONRAD", "radarConspicuous", ValueKind::radar_conspicuous},
     {"CONVIS", "visualProminence", ValueKind::integer},
     {"DRVAL1", "depthRangeMinimumValue", ValueKind::scaled},
@@ -126,7 +131,9 @@ constexpr Attribute attributes[]{
     {"RESTRN", "restriction", ValueKind::list}, {"SIGGEN", "signalGeneration", ValueKind::list},
     {"STATUS", "status", ValueKind::list}, {"SURROUNDING_DEPTH", "surroundingDepth", ValueKind::scaled},
     {"TECSOU", "techniqueOfVerticalMeasurement", ValueKind::list}, {"TOPSHP", "topmarkDaymarkShape", ValueKind::integer},
-    {"TRAFIC", "trafficFlow", ValueKind::integer}, {"VALMAG", "valueOfMagneticVariation", ValueKind::scaled},
+    {"TRAFIC", "trafficFlow", ValueKind::integer},
+    {"VALACM", "valueOfAnnualChangeInMagneticVariation", ValueKind::scaled},
+    {"VALMAG", "valueOfMagneticVariation", ValueKind::scaled},
     {"VALNMR", "valueOfNominalRange", ValueKind::scaled},
     {"VALDCO", "valueOfDepthContour", ValueKind::scaled}, {"VALSOU", "valueOfSounding", ValueKind::scaled},
     {"WATLEV", "waterLevelEffect", ValueKind::integer}, {"LITVIS", "lightVisibility", ValueKind::list},
@@ -234,9 +241,10 @@ function ChartViewerSector(feature, first, last, orientation)
             sectorLimitTwo = {sectorBearing = CreateScaledDecimal(last, 3)},
         }
     elseif orientation then
-        sector.directionalCharacter = {orientation = {
-            orientationValue = CreateScaledDecimal(orientation, 3)
-        }}
+        sector.directionalCharacter = {
+            moireEffect = contains(feature.categoryOfLight, {16}),
+            orientation = {orientationValue = CreateScaledDecimal(orientation, 3)}
+        }
     end
     feature.rhythmOfLight.lightSector = {sector}
     feature.sectorCharacteristics = {feature.rhythmOfLight}
@@ -315,8 +323,28 @@ bool bridge_opens(const EncPoint& feature) {
     });
 }
 
-const char* feature_code(const EncPoint& point) {
+const char* feature_code(const EncPoint& point, int primitive = 0) {
     const auto mode = [&point](std::string_view key) { return number<int>(get(point, key)).value_or(0); };
+    const auto source_primitive = primitive == 0 ? number<int>(get(point, "PRIM")).value_or(1) : primitive;
+    if (point.acronym == "BOYSPP") {
+        // S-65 Annex B §12.4.1.1 identifies the blue-and-yellow, vertically striped wreck mark.
+        const auto shape = mode("BOYSHP");
+        const auto categories = integer_list(get(point, "CATSPM"));
+        const auto colors = integer_list(get(point, "COLOUR"));
+        const auto pattern = integer_list(get(point, "COLPAT"));
+        const bool wreck_colors = colors.size() == 2 &&
+            std::ranges::find(colors, 5) != colors.end() && std::ranges::find(colors, 6) != colors.end();
+        if (shape >= 1 && shape <= 6 && wreck_colors &&
+            std::ranges::equal(categories, std::array{27}) && std::ranges::equal(pattern, std::array{2})) {
+            return "EmergencyWreckMarkingBuoy";
+        }
+    }
+    if (point.acronym == "SMCFAC" && source_primitive == 1) {
+        const auto categories = integer_list(get(point, "CATSCF"));
+        if (std::ranges::find(categories, 29) != categories.end()) {
+            return "MooringBuoy";
+        }
+    }
     if (point.acronym == "MORFAC") {
         switch (mode("CATMOR")) {
             case 1:
@@ -346,6 +374,15 @@ const char* feature_code(const EncPoint& point) {
     if (point.acronym == "LNDMRK") {
         const auto categories = integer_list(get(point, "CATLMK"));
         return std::ranges::find(categories, 19) != categories.end() ? "WindTurbine" : "Landmark";
+    }
+    if (point.acronym == "OBSTRN" && mode("CATOBS") == 7) {
+        // S-65 Annex B §6.2.2 treats point and area foul grounds as a separate feature.
+        if (source_primitive == 1 || source_primitive == 3) {
+            return "FoulGround";
+        }
+    }
+    if (point.acronym == "WEDKLP" && mode("CATWED") == 3) {
+        return "Seagrass";
     }
     if (point.acronym == "CTRPNT") {
         return (mode("CATCTR") == 1 || mode("CATCTR") == 5) ? "Landmark" : nullptr;
@@ -525,8 +562,12 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, std
                     scale_field(state, feature, attribute->target, *parsed);
                 }
                 break;
-            case ValueKind::text:
-                lua_pushlstring(state, value.data(), value.size());
+            case ValueKind::text_list:
+                lua_createtable(state, 1, 0);
+                if (!value.empty()) {
+                    lua_pushlstring(state, value.data(), value.size());
+                    lua_seti(state, -2, 1);
+                }
                 lua_setfield(state, feature, attribute->target);
                 break;
             case ValueKind::radar_conspicuous:
@@ -537,6 +578,17 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, std
                 }
                 break;
         }
+    }
+    if (point.acronym == "NAVLNE") {
+        if (const auto category = number<int>(get(point, "CATNAV"))) {
+            set_number(state, feature, "categoryOfNavigationLine", *category);
+        }
+        lua_createtable(state, 0, 1);
+        if (const auto bearing = number<double>(get(point, "ORIENT"));
+            bearing && *bearing >= 0.0 && *bearing <= 360.0) {
+            scale_field(state, lua_absindex(state, -1), "orientationValue", *bearing);
+        }
+        lua_setfield(state, feature, "orientation");
     }
     const auto name = get(point, "OBJNAM");
     if (!name.empty()) {
@@ -592,6 +644,42 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, std
         std::ranges::replace(categories, 26, 32);
         set_list(state, feature, "categoryOfRestrictedArea", categories);
         set_list(state, feature, "restriction", integer_list(get(point, "RESTRN")));
+    }
+    if (point.acronym == "OSPARE") {
+        // S-65 Annex B §11.7.4 maps wind and tank farms from CATPRA.
+        // S-57 can identify wave and current farms in a standardized INFORM value.
+        const auto category = number<int>(get(point, "CATPRA"));
+        const auto information = trimmed(get(point, "INFORM"));
+        const auto matches = [&](std::string_view term) {
+            return information.size() == term.size() &&
+                g_ascii_strncasecmp(information.data(), term.data(), term.size()) == 0;
+        };
+        if (category == 9) {
+            set_number(state, feature, "categoryOfOffshoreProductionArea", 1);
+        } else if (category == 8) {
+            set_number(state, feature, "categoryOfOffshoreProductionArea", 4);
+        } else if (matches("Wave farm")) {
+            set_number(state, feature, "categoryOfOffshoreProductionArea", 2);
+        } else if (matches("Current farm")) {
+            set_number(state, feature, "categoryOfOffshoreProductionArea", 3);
+        }
+    }
+    if (point.acronym == "RDOCAL") {
+        // S-101 uses an orientation list that may be empty. An S-57 radio
+        // calling-in feature carries at most one bearing.
+        lua_createtable(state, 1, 0);
+        if (const auto orientation = number<double>(get(point, "ORIENT"));
+            orientation && *orientation >= 0 && *orientation <= 360) {
+            push_scaled(state, *orientation);
+            lua_seti(state, -2, 1);
+        }
+        lua_setfield(state, feature, "orientationValue");
+    }
+    if (point.acronym == "SMCFAC" && std::string_view(rule) == "MooringBuoy") {
+        // S-65 Annex B §4.6.5 supplies a spherical shape for a converted visitors' mooring.
+        set_number(state, feature, "buoyShape", 3);
+        lua_pushboolean(state, true);
+        lua_setfield(state, feature, "visitorsMooring");
     }
     if (point.acronym == "MORFAC") {
         const auto category = number<int>(get(point, "CATMOR"));
@@ -658,6 +746,13 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, std
             scale_field(state, lua_absindex(state, -1), "speedMaximum", *speed);
         }
         lua_setfield(state, feature, "speed");
+    }
+    if (point.acronym == "MAGVAR") {
+        // S-101 encodes the S-57 reference year as a year-only truncated date.
+        const auto year = trimmed(get(point, "RYRMGV"));
+        if (year.size() == 4 && number<int>(year).value_or(0) > 0) {
+            set_text(state, feature, "referenceYearForMagneticVariation", std::string(year) + "----");
+        }
     }
     if (point.acronym == "LOCMAG") {
         // S-65 Annex B §3.1.2 converts VALLMA in decimal minutes to the
@@ -1653,7 +1748,7 @@ void S101GeometryPortrayal::set_safety_contour(double depth) {
 std::vector<std::string> S101GeometryPortrayal::commands(const EncPoint& feature, int primitive) {
     const auto geometry_rule = std::ranges::find(geometry_codes, feature.acronym,
                                                 &std::pair<std::string_view, const char*>::first);
-    const auto* module = geometry_rule == std::ranges::end(geometry_codes) ? feature_code(feature) :
+    const auto* module = geometry_rule == std::ranges::end(geometry_codes) ? feature_code(feature, primitive) :
                                                                           geometry_rule->second;
     if (feature.acronym == "RECTRC" && primitive == 3) {
         return recommended_track_area(feature, implementation_->plain_boundaries);
