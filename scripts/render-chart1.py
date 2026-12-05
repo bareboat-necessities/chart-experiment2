@@ -72,6 +72,7 @@ PLOTS = (
     Plot("plot-13", "AA5C1QO2", "Topmarks and shallow isolated danger",
          settings=("--shallow-water-dangers", "on")),
     Plot("plot-14", "AA5C1MNS", "Approved new object symbols"),
+    Plot("buoyage-directions", "AA5C1QO1", "Buoyage directions at detail scale", 5000, symbols="simplified"),
     *(Plot(f"colour-{palette}", "AA5C1WOO", "Colour test diagram", palette=palette)
       for palette in ("day", "dusk", "night")),
     Plot("full-chart", "", "Full Chart 1 composite", None),
@@ -191,6 +192,20 @@ def check_newobj_defaults(output):
         raise RuntimeError("plot-03 is missing repeated default NEWOBJ line symbols")
 
 
+def check_buoyage_directions(output):
+    # The three oriented M_NSYS rectangles in the pinned QO1 cell have no
+    # other magenta marks around their centers. Sample the same regions in both views.
+    regions = [(x - 0.035, 0.79, x + 0.035, 0.85) for x in (0.202, 0.500, 0.797)]
+    with Image.open(output / "png" / "buoyage-directions.png") as image:
+        detail = image.convert("RGB")
+        if any(magenta_columns(detail, region).total() < 20 for region in regions):
+            raise RuntimeError("QO1 is missing a buoyage direction arrow at 1:5000")
+    with Image.open(output / "png" / "plot-12.png") as image:
+        standard = image.convert("RGB")
+        if any(magenta_columns(standard, region).total() > 0 for region in regions):
+            raise RuntimeError("A QO1 buoyage direction arrow appeared at 1:14000")
+
+
 @dataclass(frozen=True)
 class Reference:
     path: str = ""
@@ -262,9 +277,11 @@ def write_report(output, rows, revision, binary_sha):
     reference_count = sum(bool(reference.path) for _, _, _, reference in rows)
     summary = (
         "Verified the pinned 2022 corrected exchange set and exported 14 numbered plots, "
-        "three palette variants of the colour test, and the full composite. Each candidate consists "
+        "one supplementary buoyage-directions plot, three palette variants of the colour test, "
+        "and the full composite. Each candidate consists "
         "of a vector PDF and a 120 DPI PNG rasterized from that PDF. The checks confirm the cell counts, "
-        "distinct buoy styles and palettes, and the default NEWOBJ examples in plot 3."
+        "distinct buoy styles and palettes, the scale-dependent buoyage directions, "
+        "and the default NEWOBJ examples in plot 3."
     )
     review = (
         f"{reference_count} external reference PNGs were supplied for review. "
@@ -386,6 +403,7 @@ def main():
         rows.append((plot, width, height, load_reference(plot, args.reference_dir, reference_metadata, output)))
     check_variants(output)
     check_newobj_defaults(output)
+    check_buoyage_directions(output)
     port_text = execute(["pdftotext", "-layout", output / "pdf" / "plot-05.pdf", "-"])
     port_labels = {line.strip() for line in port_text.splitlines()}
     if not {"Distance mark", "Distance point with no mark"} <= port_labels:
