@@ -19,6 +19,7 @@ run_and_record "$work_dir/default-cold.log" env -u DISPLAY -u WAYLAND_DISPLAY \
     "$viewer" --cache-dir "$cache_dir" --prepare-only
 grep -Fq 'Scene cache miss' "$work_dir/default-cold.log"
 grep -Fq '(0 unsupported points, 0 rule errors, 0 missing symbols)' "$work_dir/default-cold.log"
+grep -Eq 'S-101 geometry portrayal used [1-9][0-9]* catalogue rules' "$work_dir/default-cold.log"
 grep -Eq '^S-57 Chart 1 ready .*\(14 cells, .* [1-9][0-9]* symbol instances\)' "$work_dir/default-cold.log"
 run_and_record "$work_dir/default-warm.log" "$viewer" --cache-dir "$cache_dir" --offline --prepare-only
 grep -Fq 'Scene cache hit' "$work_dir/default-warm.log"
@@ -57,6 +58,17 @@ check_vector_pdf() {
 check_vector_pdf full-chart 'ECDIS SYMBOLS' --chart1
 grep -Fq 'Scene cache hit S-57 Chart 1' "$work_dir/full-chart-export.log"
 check_vector_pdf depths-panel 'quality of data' --panel AA5C1HIO
+check_vector_pdf route-panel '090 deg' --panel AA5C1MOO --pdf-scale 14000
+check_vector_pdf aids-panel 'LFl W 10s' --panel AA5C1PRS --pdf-scale 14000
+check_vector_pdf colour-day 'colour test diagram' --panel AA5C1WOO --pdf-scale 14000 --palette day
+check_vector_pdf colour-dusk 'colour test diagram' --panel AA5C1WOO --pdf-scale 14000 --palette dusk
+for palette in day dusk; do
+    pdftoppm -singlefile -scale-to 128 "$work_dir/colour-$palette.pdf" "$work_dir/colour-$palette"
+done
+if cmp -s "$work_dir/colour-day.ppm" "$work_dir/colour-dusk.ppm"; then
+    printf '%s\n' 'Day and dusk exports rendered identically' >&2
+    exit 1
+fi
 
 export XDG_RUNTIME_DIR="$work_dir/runtime"
 mkdir -m 700 "$XDG_RUNTIME_DIR"

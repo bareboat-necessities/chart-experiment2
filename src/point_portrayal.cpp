@@ -57,6 +57,21 @@ constexpr std::pair<std::string_view, const char*> feature_codes[]{
     {"WATTUR", "WaterTurbulence"}, {"WEDKLP", "WeedKelp"}, {"WRECKS", "Wreck"},
 };
 
+constexpr std::pair<std::string_view, const char*> geometry_codes[]{
+    {"ADMARE", "AdministrationArea"}, {"ARCSLN", "ArchipelagicSeaLaneArea"}, {"ASLXIS", "ArchipelagicSeaLaneAxis"},
+    {"BRIDGE", "Bridge"},
+    {"CANALS", "Canal"}, {"CBLARE", "CableArea"}, {"CBLOHD", "CableOverhead"}, {"CBLSUB", "CableSubmarine"},
+    {"COALNE", "Coastline"}, {"DEPCNT", "DepthContour"}, {"DEPARE", "DepthArea"}, {"DOCARE", "DockArea"},
+    {"DRGARE", "DredgedArea"}, {"DWRTCL", "DeepWaterRouteCentreline"}, {"DWRTPT", "DeepWaterRoutePart"},
+    {"FAIRWY", "Fairway"}, {"FERYRT", "FerryRoute"}, {"ISTZNE", "InshoreTrafficZone"},
+    {"NAVLNE", "NavigationLine"},
+    {"PIPARE", "SubmarinePipelineArea"}, {"PIPOHD", "PipelineOverhead"}, {"PIPSOL", "PipelineSubmarineOnLand"},
+    {"RCRTCL", "RecommendedRouteCentreline"}, {"RECTRC", "RecommendedTrack"}, {"RIVERS", "River"}, {"ROADWY", "Road"},
+    {"TSSBND", "TrafficSeparationSchemeBoundary"}, {"TSSCRS", "TrafficSeparationSchemeCrossing"},
+    {"TSSLPT", "TrafficSeparationSchemeLanePart"}, {"TSSRON", "TrafficSeparationSchemeRoundabout"},
+    {"TWRTPT", "TwoWayRoutePart"}, {"UNSARE", "UnsurveyedArea"},
+};
+
 enum class ValueKind { integer, list, scaled, text };
 
 struct Attribute {
@@ -68,7 +83,8 @@ struct Attribute {
 constexpr Attribute attributes[]{
     {"BCNSHP", "beaconShape", ValueKind::integer}, {"BOYSHP", "buoyShape", ValueKind::integer},
     {"CATAIR", "categoryOfAirportAirfield", ValueKind::list}, {"CATACH", "categoryOfAnchorage", ValueKind::list},
-    {"CATCAM", "categoryOfCardinalMark", ValueKind::integer}, {"CATCRN", "categoryOfCrane", ValueKind::integer},
+    {"CATCAM", "categoryOfCardinalMark", ValueKind::integer}, {"CATCOA", "categoryOfCoastline", ValueKind::integer},
+    {"CATCRN", "categoryOfCrane", ValueKind::integer}, {"CATDOC", "categoryOfDock", ValueKind::integer},
     {"CATDAM", "categoryOfDam", ValueKind::integer}, {"CATDIS", "categoryOfDistanceMark", ValueKind::integer},
     {"CATDPG", "categoryOfDumpingGround", ValueKind::list}, {"CATFIF", "categoryOfFishingFacility", ValueKind::integer},
     {"CATFOG", "categoryOfFogSignal", ValueKind::integer}, {"CATGAT", "categoryOfGate", ValueKind::integer},
@@ -98,7 +114,11 @@ constexpr Attribute attributes[]{
     {"TECSOU", "techniqueOfVerticalMeasurement", ValueKind::list}, {"TOPSHP", "topmarkDaymarkShape", ValueKind::integer},
     {"TRAFIC", "trafficFlow", ValueKind::integer}, {"VALMAG", "valueOfMagneticVariation", ValueKind::scaled},
     {"VALLMA", "valueOfLocalMagneticAnomaly", ValueKind::scaled}, {"VALNMR", "valueOfNominalRange", ValueKind::scaled},
-    {"VALSOU", "valueOfSounding", ValueKind::scaled}, {"WATLEV", "waterLevelEffect", ValueKind::integer},
+    {"VALDCO", "valueOfDepthContour", ValueKind::scaled}, {"VALSOU", "valueOfSounding", ValueKind::scaled},
+    {"WATLEV", "waterLevelEffect", ValueKind::integer}, {"LITVIS", "lightVisibility", ValueKind::list},
+    {"CATCBL", "categoryOfCable", ValueKind::integer}, {"CATPIP", "categoryOfPipelinePipe", ValueKind::list},
+    {"CATROD", "categoryOfRoad", ValueKind::integer}, {"CATFRY", "categoryOfFerry", ValueKind::integer},
+    {"SCAMIN", "scaleMinimum", ValueKind::integer},
 };
 
 constexpr std::string_view host = R"(
@@ -108,13 +128,27 @@ sqParams = {'SpatialAssociation', 'theQualityInformation', 'SpatialQuality'}
 unpack = table.unpack
 EqMetaMethodGuarantee = false
 EncodeDEFString = function(text) return text end
-Debug = {StartPerformance = function() end, StopPerformance = function() end}
+local function noop() end
+Debug = {StartPerformance = noop, StopPerformance = noop, FirstChanceError = noop, Trace = noop}
 
 local emptyIterator = function() return nil end
-local emptyAssociation = {GetInformationAssociation = emptyIterator}
+local function spatialAssociation(feature)
+    return {GetInformationAssociation = function() return feature._spatialQuality end}
+end
 local pointMethods = {
-    GetFlattenedSpatialAssociations = function() return emptyIterator end,
-    GetSpatialAssociation = function() return emptyAssociation end,
+    GetFlattenedSpatialAssociations = function(feature)
+        if feature.PrimitiveType ~= PrimitiveType.Curve and
+            not (feature.PrimitiveType == PrimitiveType.Surface and feature.Code == 'ShorelineConstruction') then
+            return emptyIterator
+        end
+        local association = spatialAssociation(feature)
+        return function()
+            local result = association
+            association = nil
+            return result
+        end
+    end,
+    GetSpatialAssociation = spatialAssociation,
     GetSpatialAssociations = function() return {} end,
     FlattenSpatialAssociation = function() return {} end,
     GetFeatureAssociations = function() return {} end,
@@ -123,38 +157,61 @@ local pointMethods = {
     GetInformationAssociation = emptyIterator,
 }
 function GetFeatureName(feature)
+    feature._nameRead = true
     local primary = feature.featureName[1]
     return primary and primary.name or nil
 end
 
-function ChartViewerRun(rule, feature, context)
-    setmetatable(feature, {__index = pointMethods})
+function ChartViewerRun(rule, feature, context, colocatedText)
+    setmetatable(feature, {__index = function(self, key)
+        if type(key) == 'string' and key:sub(1, 1) == '!' then return rawget(self, key:sub(2)) end
+        return pointMethods[key]
+    end})
     local output = {}
     local portrayal = {
         DrawingInstructions = output,
         AddInstructions = function(_, value) output[#output + 1] = value end,
         AddTextInstruction = function(_, text)
-            if (feature.Code == 'SeabedArea' or feature.Code == 'HighConfidenceDepthArea')
+            if (context.ChartOne or feature.Code == 'SeabedArea' or feature.Code == 'HighConfidenceDepthArea')
                 and text and #text > 0 then
                 output[#output + 1] = {text}
             end
         end,
-        GetColocatedTextCount = function() return 0 end,
+        GetColocatedTextCount = function() return colocatedText end,
         GetInstructionCount = function() return #output end,
         AddSpatialReference = function() end,
-        SimpleLineStyle = function() end,
+        SimpleLineStyle = function(_, style, width, color)
+            output[#output + 1] = 'SimpleLineStyle:' .. style .. ',' .. width .. ',' .. color
+        end,
     }
-    rule(feature, portrayal, context)
+    local dateDependent = context.ChartOne and ProcessFixedAndPeriodicDates(feature, portrayal)
+    local viewingGroup = rule(feature, portrayal, context)
+    if context.ChartOne and viewingGroup then
+        if not feature._nameRead then
+            local name = GetFeatureName(feature)
+            local dredged = feature.Code == 'DredgedArea'
+            if name and not (dredged and string.lower(name) == 'dredged area') then
+                local offset = dredged and '-7.02' or '-3.51'
+                portrayal:AddInstructions('TextAlignHorizontal:Center;TextAlignVertical:Top;LocalOffset:0,' .. offset .. ';FontColor:CHBLK')
+                portrayal:AddTextInstruction(name)
+            end
+        end
+        ProcessNauticalInformation(feature, portrayal, context, viewingGroup)
+        if dateDependent then AddDateDependentSymbol(feature, portrayal, context, viewingGroup) end
+    end
     return output
 end
 
-local soundingFeature = setmetatable({Code = 'Sounding'}, {__index = pointMethods})
-function ChartViewerSounding(depth, context)
-    return SNDFRM04(soundingFeature, nil, context, nil, CreateScaledDecimal(depth, 1))
+function ChartViewerSounding(depth, context, quality, technique, status)
+    local sounding = setmetatable({Code = contains(quality, {5}) and 'DepthNoBottomFound' or 'Sounding',
+        qualityOfVerticalMeasurement = quality, techniqueOfVerticalMeasurement = technique, status = status},
+        {__index = pointMethods})
+    return SNDFRM04(sounding, nil, context, nil, CreateScaledDecimal(depth, 1))
 end
 
 function ChartViewerSector(feature, first, last, orientation)
-    local sector = {colour = feature.colour, valueOfNominalRange = feature.valueOfNominalRange}
+    local sector = {colour = feature.colour, valueOfNominalRange = feature.valueOfNominalRange,
+        lightVisibility = feature.lightVisibility}
     if first and last then
         sector.sectorLimit = {
             sectorLimitOne = {sectorBearing = CreateScaledDecimal(first, 3)},
@@ -223,6 +280,16 @@ std::vector<int> integer_list(std::string_view input) {
         input.remove_prefix(delimiter + 1);
     }
     return values;
+}
+
+int vertical_technique(int s57_value) {
+    // S-65 Annex B, technique of sounding measurement.
+    switch (s57_value) {
+        case 6: return 18; // mechanically swept
+        case 7: return 15; // LIDAR
+        case 14: return 17; // hyperspectral imagery
+        default: return s57_value;
+    }
 }
 
 const char* feature_code(const EncPoint& point) {
@@ -332,25 +399,57 @@ void set_list(lua_State* state, int feature, const char* name, const std::vector
     lua_setfield(state, feature, name);
 }
 
+void push_list_mask(lua_State* state, std::uint32_t mask) {
+    lua_createtable(state, std::popcount(mask), 0);
+    int index = 1;
+    while (mask) {
+        lua_pushinteger(state, std::countr_zero(mask));
+        lua_seti(state, -2, index++);
+        mask &= mask - 1;
+    }
+}
+
 void scale_field(lua_State* state, int feature, const char* name, double value) {
     push_scaled(state, value);
     lua_setfield(state, feature, name);
 }
 
-void push_feature(lua_State* state, const EncPoint& point, const char* rule, int topmark) {
+void set_text(lua_State* state, int feature, const char* name, std::string_view value) {
+    if (!value.empty()) {
+        lua_pushlstring(state, value.data(), value.size());
+        lua_setfield(state, feature, name);
+    }
+}
+
+std::string s100_date(std::string_view input) {
+    if (input.size() == 8 && std::ranges::all_of(input, [](char character) {
+            return character >= '0' && character <= '9';
+        })) {
+        return std::string(input.substr(0, 4)) + '-' + std::string(input.substr(4, 2)) + '-' +
+               std::string(input.substr(6, 2));
+    }
+    return {};
+}
+
+void push_feature(lua_State* state, const EncPoint& point, const char* rule, std::optional<int> topmark,
+                  int primitive) {
     lua_createtable(state, 0, 20);
     const auto feature = lua_absindex(state, -1);
     lua_pushstring(state, rule);
     lua_setfield(state, feature, "Code");
-    const bool source_area = point.acronym == "RESARE" || point.acronym == "SWPARE";
-    set_number(state, feature, "PrimitiveType", source_area ? 3 : 1);
+    set_number(state, feature, "PrimitiveType", primitive);
 
     // Some mandatory list fields may be empty after an S-57 unknown attribute value.
     for (const char* name : {"colour", "status", "signalGeneration", "featureName",
                             "categoryOfAnchorage", "categoryOfSpecialPurposeMark", "categoryOfLight",
-                            "categoryOfAirportAirfield"}) {
+                            "categoryOfAirportAirfield", "restriction"}) {
         lua_newtable(state);
         lua_setfield(state, feature, name);
+    }
+    if (const auto quality = number<int>(get(point, "QUAPOS"))) {
+        lua_createtable(state, 0, 1);
+        set_number(state, lua_absindex(state, -1), "qualityOfHorizontalMeasurement", *quality);
+        lua_setfield(state, feature, "_spatialQuality");
     }
     for (const auto& [key, value] : point.attributes) {
         const auto attribute = std::ranges::find(attributes, key, &Attribute::source);
@@ -363,9 +462,14 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, int
                     set_number(state, feature, attribute->target, *parsed);
                 }
                 break;
-            case ValueKind::list:
-                set_list(state, feature, attribute->target, integer_list(value));
+            case ValueKind::list: {
+                auto values = integer_list(value);
+                if (key == "TECSOU") {
+                    std::ranges::transform(values, values.begin(), vertical_technique);
+                }
+                set_list(state, feature, attribute->target, values);
                 break;
+            }
             case ValueKind::scaled:
                 if (const auto parsed = number<double>(value)) {
                     scale_field(state, feature, attribute->target, *parsed);
@@ -385,6 +489,29 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, int
         lua_setfield(state, -2, "name");
         lua_seti(state, -2, 1);
         lua_pop(state, 1);
+    }
+    auto information = get(point, "INFORM");
+    if (information.empty()) {
+        information = get(point, "NINFOM");
+    }
+    const auto file = get(point, "TXTDSC");
+    if (!information.empty() || !file.empty()) {
+        lua_createtable(state, 1, 0);
+        lua_createtable(state, 0, 2);
+        const auto item = lua_absindex(state, -1);
+        set_text(state, item, "text", information);
+        set_text(state, item, "fileReference", file);
+        lua_seti(state, -2, 1);
+        lua_setfield(state, feature, "information");
+    }
+    const auto start_date = s100_date(get(point, "DATSTA"));
+    const auto end_date = s100_date(get(point, "DATEND"));
+    if (!start_date.empty() || !end_date.empty()) {
+        lua_createtable(state, 0, 2);
+        const auto item = lua_absindex(state, -1);
+        set_text(state, item, "dateStart", start_date);
+        set_text(state, item, "dateEnd", end_date);
+        lua_setfield(state, feature, "fixedDateRange");
     }
     if (point.acronym == "CTRPNT") {
         const auto category = number<int>(get(point, "CATCTR"));
@@ -407,9 +534,21 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, int
             set_number(state, feature, "buoyShape", 3);
         }
     }
-    if (topmark != 0) {
+    if (const auto category = number<int>(get(point, "CATTRK"))) {
+        lua_pushboolean(state, *category == 1);
+        lua_setfield(state, feature, "basedOnFixedMarks");
+    }
+    if (point.acronym == "BRIDGE") {
+        const auto categories = integer_list(get(point, "CATBRG"));
+        const auto opening = std::ranges::any_of(categories, [](int category) {
+            return category == 2 || category == 3 || category == 4 || category == 5 || category == 7;
+        });
+        lua_pushboolean(state, opening);
+        lua_setfield(state, feature, "openingBridge");
+    }
+    if (topmark) {
         lua_createtable(state, 0, 1);
-        lua_pushinteger(state, topmark);
+        lua_pushinteger(state, *topmark);
         lua_setfield(state, -2, "topmarkDaymarkShape");
         lua_setfield(state, feature, "topmark");
     }
@@ -471,7 +610,7 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, int
 
 class Rules {
 public:
-    Rules(const std::filesystem::path& catalogue, double safety_depth)
+    Rules(const std::filesystem::path& catalogue, double safety_depth, bool chart1)
         : state_(luaL_newstate(), &lua_close) {
         if (!state_) {
             throw std::runtime_error("Cannot initialize Lua portrayal");
@@ -505,16 +644,25 @@ public:
         lua_createtable(state, 0, 8);
         const auto context = lua_absindex(state, -1);
         scale_field(state, context, "SafetyDepth", safety_depth);
-        scale_field(state, context, "SafetyContour", std::max(safety_depth, 30.0));
+        scale_field(state, context, "SafetyContour", chart1 ? safety_depth : std::max(safety_depth, 30.0));
+        scale_field(state, context, "ShallowContour", 5.0);
+        scale_field(state, context, "DeepContour", 30.0);
         scale_field(state, context, "SafetyHeight", 10.0);
-        lua_pushboolean(state, true);
+        lua_pushboolean(state, !chart1);
         lua_setfield(state, context, "SimplifiedSymbols");
-        lua_pushboolean(state, true);
+        lua_pushboolean(state, !chart1);
         lua_setfield(state, context, "PlainBoundaries");
+        lua_pushboolean(state, chart1);
+        lua_setfield(state, context, "ChartOne");
+        lua_pushboolean(state, chart1);
+        lua_setfield(state, context, "ShowContourLabels");
+        lua_pushboolean(state, !chart1);
+        lua_setfield(state, context, "TwoShades");
         context_ = luaL_ref(state, LUA_REGISTRYINDEX);
     }
 
-    void point(const EncPoint& point, const char* module, int topmark, auto emit, auto text) {
+    void point(const EncPoint& point, const char* module, std::optional<int> topmark, int primitive,
+               int colocated_text, auto emit, auto text) {
         auto* state = state_.get();
         const LuaStack frame(state);
         load_module(module);
@@ -522,9 +670,10 @@ public:
         if (lua_getglobal(state, module) != LUA_TFUNCTION) {
             throw std::runtime_error("IHO rule does not implement the expected point entry");
         }
-        push_feature(state, point, module, topmark);
+        push_feature(state, point, module, topmark, primitive);
         lua_rawgeti(state, LUA_REGISTRYINDEX, context_);
-        call(state, 3, 1);
+        lua_pushinteger(state, colocated_text);
+        call(state, 4, 1);
         for (std::size_t index = 1; index <= lua_rawlen(state, -1); ++index) {
             lua_geti(state, -1, static_cast<lua_Integer>(index));
             std::size_t size = 0;
@@ -541,7 +690,8 @@ public:
         }
     }
 
-    void sounding(float depth, auto emit) {
+    void sounding(const Sounding& sounding, auto emit) {
+        const auto depth = sounding.depth;
         if (!std::isfinite(depth) || std::abs(depth) >= 100'000.0F) {
             return;
         }
@@ -550,7 +700,14 @@ public:
         lua_getglobal(state, "ChartViewerSounding");
         lua_pushinteger(state, std::llround(static_cast<double>(depth) * 10.0));
         lua_rawgeti(state, LUA_REGISTRYINDEX, context_);
-        call(state, 2, 2);
+        push_list_mask(state, sounding.vertical_quality);
+        std::uint32_t techniques{};
+        for (auto raw = sounding.vertical_technique; raw; raw &= raw - 1) {
+            techniques |= std::uint32_t{1} << vertical_technique(std::countr_zero(raw));
+        }
+        push_list_mask(state, techniques);
+        push_list_mask(state, sounding.status);
+        call(state, 5, 2);
         const auto offset = static_cast<float>(lua_tonumber(state, -1));
         lua_pop(state, 1);
         for (std::size_t index = 1; index <= lua_rawlen(state, -1); ++index) {
@@ -589,9 +746,14 @@ struct Placement {
     float max_scale{};
     float scale{1.0F};
     float world_units_per_pixel{};
+    float text_vertical_offset{};
+    float font_mm{3.51F};
+    int text_horizontal{1};
+    int text_vertical{2};
+    bool magenta_text{};
 };
 
-void instructions(std::string_view list, Placement& placement, auto emit) {
+void instructions(std::string_view list, Placement& placement, auto emit, auto geometry) {
     while (!list.empty()) {
         const auto separator = list.find(';');
         const auto operation = list.substr(0, separator);
@@ -613,7 +775,21 @@ void instructions(std::string_view list, Placement& placement, auto emit) {
                 placement.max_scale = std::max(0.0F, number<float>(argument).value_or(0));
             } else if (verb == "ScaleFactor") {
                 placement.scale = std::clamp(number<float>(argument).value_or(1), 0.25F, 4.0F);
+            } else if (verb == "TextAlignHorizontal") {
+                placement.text_horizontal = argument == "Start" ? 3 : argument == "End" ? 2 : 1;
+            } else if (verb == "TextAlignVertical") {
+                placement.text_vertical = argument == "Top" ? 3 : argument == "Bottom" ? 1 : 2;
+            } else if (verb == "TextVerticalOffset") {
+                placement.text_vertical_offset = number<float>(argument).value_or(0);
+            } else if (verb == "FontSize") {
+                placement.font_mm = 0.351F * number<float>(argument).value_or(10);
+            } else if (verb == "FontColor") {
+                placement.magenta_text = argument == "CHMGD";
+            } else {
+                geometry(verb, argument);
             }
+        } else if (verb == "ClearGeometry") {
+            geometry(verb, std::string_view{});
         }
         if (separator == std::string_view::npos) {
             break;
@@ -623,6 +799,125 @@ void instructions(std::string_view list, Placement& placement, auto emit) {
 }
 
 constexpr std::string_view missing_symbol = "QUESMRK1";
+
+struct PlanePoint {
+    double x;
+    double y;
+};
+
+class PointGeometry {
+public:
+    PointGeometry(const EncPoint& point, const PortrayalAtlas& atlas, EncScene& scene, bool chart1)
+        : origin_{point.x, point.y}, atlas_(atlas), triangles_(scene.triangles),
+          scale_(chart1 ? number<double>(get(point, "PORTRAYAL_METRES_PER_MM")).value_or(14.0) : 0.0) {}
+
+    bool instruction(std::string_view operation, std::string_view argument) {
+        if (!(scale_ > 0)) {
+            return false;
+        }
+        const auto fields = split(argument);
+        if (operation == "ArcByRadius") {
+            center_ = {origin_.x + number<double>(fields[0]).value_or(0) * scale_,
+                       origin_.y + number<double>(fields[1]).value_or(0) * scale_};
+            radius_ = number<double>(fields[2]).value_or(0) * scale_;
+            direction_ = number<double>(fields[3]).value_or(0);
+            sweep_ = std::clamp(number<double>(fields[4]).value_or(0), -360.0, 360.0);
+            geometry_ = Geometry::arc;
+        } else if (operation == "AugmentedRay") {
+            direction_ = number<double>(fields[1]).value_or(0);
+            const auto world_scale = fields[2] == "LocalCRS" ? scale_ : 1.0;
+            length_ = number<double>(fields[3]).value_or(0) * world_scale;
+            geometry_ = Geometry::ray;
+        } else if (operation == "SimpleLineStyle") {
+            dash_ = fields[0] == "dash";
+            width_ = number<double>(fields[1]).value_or(0) * scale_;
+            color_ = atlas_.colors.color(fields[2]);
+        } else if (operation == "LineInstruction" && argument == "_simple_" && width_ > 0 && color_ != 0) {
+            if (geometry_ == Geometry::arc && radius_ > 0 && sweep_ != 0) {
+                return arc();
+            }
+            if (geometry_ == Geometry::ray && length_ > 0) {
+                return ray();
+            }
+        } else if (operation == "ClearGeometry") {
+            geometry_ = Geometry::none;
+        }
+        return false;
+    }
+
+private:
+    enum class Geometry { none, ray, arc };
+
+    static std::array<std::string_view, 5> split(std::string_view arguments) {
+        std::array<std::string_view, 5> fields{};
+        for (auto& field : fields) {
+            const auto comma = arguments.find(',');
+            field = arguments.substr(0, comma);
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            arguments.remove_prefix(comma + 1);
+        }
+        return fields;
+    }
+
+    static PlanePoint offset(PlanePoint origin, double bearing, double distance) {
+        const double angle = bearing * (std::numbers::pi / 180.0);
+        return {origin.x + std::sin(angle) * distance, origin.y + std::cos(angle) * distance};
+    }
+
+    void quad(PlanePoint a, PlanePoint b, PlanePoint c, PlanePoint d) {
+        const std::array<PlanePoint, 6> vertices{a, b, c, b, d, c};
+        for (const auto& point : vertices) {
+            triangles_.push_back({static_cast<float>(point.x), static_cast<float>(point.y), color_});
+        }
+    }
+
+    bool arc() {
+        const int parts = static_cast<int>(std::ceil(std::abs(sweep_) / 3));
+        const auto half = width_ / 2;
+        const auto near = std::max(0.0, radius_ - half);
+        const auto far = radius_ + half;
+        for (int i = 0; i < parts; ++i) {
+            if (dash_ && i % 3 == 2) {
+                continue;
+            }
+            const auto start = direction_ + sweep_ * i / parts;
+            const auto end = direction_ + sweep_ * (i + 1) / parts;
+            quad(offset(center_, start, near), offset(center_, start, far),
+                 offset(center_, end, near), offset(center_, end, far));
+        }
+        return true;
+    }
+
+    bool ray() {
+        // The catalogue emits a short local leg for ordinary light sectors and a
+        // distance in metres for a directional light.
+        const auto increment = dash_ ? std::max(width_ * 9, length_ / 2'000) : length_;
+        const auto extent = dash_ ? increment * 2 / 3 : length_;
+        for (double distance = 0; distance < length_; distance += increment) {
+            const auto start = offset(origin_, direction_, distance);
+            const auto end = offset(origin_, direction_, std::min(distance + extent, length_));
+            quad(offset(start, direction_ - 90, width_ / 2), offset(start, direction_ + 90, width_ / 2),
+                 offset(end, direction_ - 90, width_ / 2), offset(end, direction_ + 90, width_ / 2));
+        }
+        return true;
+    }
+
+    PlanePoint origin_;
+    const PortrayalAtlas& atlas_;
+    std::vector<ChartVertex>& triangles_;
+    double scale_;
+    PlanePoint center_{};
+    Geometry geometry_{};
+    double radius_{};
+    double direction_{};
+    double sweep_{};
+    double length_{};
+    double width_{};
+    std::uint32_t color_{};
+    bool dash_{};
+};
 
 struct SymbolOutput {
     const PortrayalAtlas& atlas;
@@ -699,8 +994,86 @@ std::uint64_t position_key(const EncPoint& point) {
 
 bool buoy_or_beacon(const EncPoint& point) {
     return point.acronym.starts_with("BOY") || point.acronym.starts_with("BCN") ||
+           point.acronym == "LITFLT" ||
            (point.acronym == "MORFAC" && get(point, "CATMOR") == "7");
 }
+
+void feature_references(const EncPoint& point, auto visit) {
+    auto links = get(point, "LNAM_REFS");
+    if (links.starts_with('(') && links.ends_with(')')) {
+        const auto start = links.find(':');
+        if (start == std::string_view::npos) {
+            return;
+        }
+        links = links.substr(start + 1, links.size() - start - 2);
+    }
+    while (!links.empty()) {
+        const auto comma = links.find(',');
+        visit(trimmed(links.substr(0, comma)));
+        if (comma == std::string_view::npos) {
+            return;
+        }
+        links.remove_prefix(comma + 1);
+    }
+}
+
+class TopmarkAssociations {
+public:
+    explicit TopmarkAssociations(const std::vector<EncPoint>& points) {
+        std::unordered_map<std::string_view, const EncPoint*> ids;
+        std::unordered_map<std::uint64_t, const EncPoint*> positions;
+        for (const auto& point : points) {
+            if (const auto id = get(point, "LNAM"); !id.empty()) {
+                ids.try_emplace(id, &point);
+            }
+            if (point.acronym == "TOPMAR") {
+                positions.try_emplace(position_key(point), &point);
+            }
+        }
+        for (const auto& point : points) {
+            feature_references(point, [&](std::string_view id) {
+                const auto linked = ids.find(id);
+                if (linked == ids.end()) {
+                    return;
+                }
+                const auto* other = linked->second;
+                if (point.acronym == "TOPMAR" && buoy_or_beacon(*other)) {
+                    link(*other, point);
+                } else if (other->acronym == "TOPMAR" && buoy_or_beacon(point)) {
+                    link(point, *other);
+                }
+            });
+        }
+        for (const auto& point : points) {
+            if (buoy_or_beacon(point) && !supports_.contains(&point)) {
+                const auto mark = positions.find(position_key(point));
+                if (mark != positions.end() && !attached_.contains(mark->second)) {
+                    link(point, *mark->second);
+                }
+            }
+        }
+    }
+
+    [[nodiscard]] bool attached(const EncPoint& point) const { return attached_.contains(&point); }
+
+    [[nodiscard]] std::optional<int> shape(const EncPoint& point) const {
+        if (const auto found = supports_.find(&point); found != supports_.end()) {
+            return number<int>(get(*found->second, "TOPSHP")).value_or(0);
+        }
+        return std::nullopt;
+    }
+
+private:
+    void link(const EncPoint& support, const EncPoint& mark) {
+        const auto inserted = supports_.try_emplace(&support, &mark);
+        if (inserted.first->second == &mark) {
+            attached_.insert(&mark);
+        }
+    }
+
+    std::unordered_map<const EncPoint*, const EncPoint*> supports_;
+    std::unordered_set<const EncPoint*> attached_;
+};
 
 bool label(SymbolOutput& output, const EncPoint& point, const Chart1PointInstruction& command,
            float max_scale) {
@@ -755,30 +1128,53 @@ void chart1_symbols(SymbolOutput& output, const EncPoint& point, float max_scale
 
 } // namespace
 
-MappingStats portray(const EncScene& scene, const PortrayalAtlas& atlas,
-                     std::vector<SymbolInstance>& symbols, double safety_depth) {
-    Rules rules(atlas.catalogue, safety_depth);
+struct S101GeometryPortrayal::Implementation {
+    explicit Implementation(const std::filesystem::path& catalogue, double safety_depth)
+        : rules(catalogue, safety_depth, true) {}
+
+    Rules rules;
+    std::unordered_set<std::string> diagnosed;
+};
+
+S101GeometryPortrayal::S101GeometryPortrayal(const std::filesystem::path& catalogue, double safety_depth)
+    : implementation_(std::make_unique<Implementation>(catalogue, safety_depth)) {}
+
+S101GeometryPortrayal::~S101GeometryPortrayal() = default;
+
+std::vector<std::string> S101GeometryPortrayal::commands(const EncPoint& feature, int primitive) {
+    const auto geometry_rule = std::ranges::find(geometry_codes, feature.acronym,
+                                                &std::pair<std::string_view, const char*>::first);
+    const auto* module = geometry_rule == std::ranges::end(geometry_codes) ? feature_code(feature) :
+                                                                          geometry_rule->second;
+    std::vector<std::string> output;
+    // The older Chart 1 fixture carries one polygonal RECTRC. RecommendedTrack
+    // is defined only for curves; its legacy perimeter can use the ENC fallback.
+    if (!module || (feature.acronym == "RECTRC" && primitive != 2)) {
+        return output;
+    }
+    try {
+        implementation_->rules.point(feature, module, std::nullopt, primitive, 0,
+            [&](std::string_view instructions) { output.emplace_back(instructions); },
+            [&](std::string_view label) { output.emplace_back("TextInstruction:" + std::string(label)); });
+    } catch (const std::runtime_error& error) {
+        if (implementation_->diagnosed.insert(module).second) {
+            std::clog << "S-101 geometry rule " << module << ": " << error.what() << '\n';
+        }
+        output.clear();
+    }
+    return output;
+}
+
+MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
+                     std::vector<SymbolInstance>& symbols, double safety_depth, bool chart1) {
+    Rules rules(atlas.catalogue, safety_depth, chart1);
     SymbolOutput output{atlas, {}, {}};
-    std::unordered_map<std::uint64_t, int> topmarks;
-    std::unordered_set<std::uint64_t> topmark_supports;
-    for (const auto& point : scene.points) {
-        if (point.acronym == "TOPMAR") {
-            if (const auto shape = number<int>(get(point, "TOPSHP"))) {
-                topmarks.emplace(position_key(point), *shape);
-            }
-        }
-    }
-    if (!topmarks.empty()) {
-        for (const auto& point : scene.points) {
-            if (buoy_or_beacon(point) && topmarks.contains(position_key(point))) {
-                topmark_supports.insert(position_key(point));
-            }
-        }
-    }
+    const TopmarkAssociations topmarks(scene.points);
+    std::unordered_map<std::uint64_t, int> colocated_light_text;
 
     for (const auto& sounding : scene.soundings) {
         bool drawn = false;
-        rules.sounding(sounding.depth, [&](auto symbol, float offset) {
+        rules.sounding(sounding, [&](auto symbol, float offset) {
             drawn |= output.emit(symbol, sounding.x, sounding.y,
                                  {.priority = 18, .x = offset, .max_scale = sounding.max_scale,
                                   .world_units_per_pixel = sounding.world_units_per_pixel});
@@ -810,39 +1206,45 @@ MappingStats portray(const EncScene& scene, const PortrayalAtlas& atlas,
             continue;
         }
         const auto key = position_key(point);
-        if (point.acronym == "TOPMAR" && topmark_supports.contains(key)) {
+        if (topmarks.attached(point)) {
             continue;
         }
-        int topmark = 0;
-        if (buoy_or_beacon(point)) {
-            if (const auto entry = topmarks.find(key); entry != topmarks.end()) {
-                topmark = entry->second;
-            }
-        }
+        const auto topmark = topmarks.shape(point);
+        const bool light = point.acronym == "LIGHTS";
+        int* light_text = chart1 && light ? &colocated_light_text[key] : nullptr;
+        PointGeometry geometry(point, atlas, scene, chart1 && light);
         Placement placement{.max_scale = max_scale, .world_units_per_pixel = point.world_units_per_pixel};
         bool drawn = false;
         const auto emit = [&](std::string_view list) {
             instructions(list, placement, [&](auto symbol, const auto& options) {
                 drawn |= output.emit(symbol, point.x, point.y, options);
+            }, [&](auto operation, auto argument) {
+                drawn |= geometry.instruction(operation, argument);
             });
         };
         const auto text = [&](std::string_view content) {
             Chart1PointInstruction command{};
             command.text = content;
             command.offset_x_mm = placement.x;
-            command.offset_y_mm = placement.y;
-            command.horizontal_justification = 1;
-            command.vertical_justification = 2;
+            command.offset_y_mm = placement.y + placement.text_vertical_offset;
+            command.horizontal_justification = placement.text_horizontal;
+            command.vertical_justification = placement.text_vertical;
+            command.text_body_mm = placement.font_mm;
+            command.magenta = placement.magenta_text;
             drawn |= label(output, point, command, placement.max_scale);
+            if (light_text) {
+                ++*light_text;
+            }
         };
         try {
-            rules.point(point, rule, topmark, emit, text);
-            if (!drawn && point.acronym == "LIGHTS") {
+            const auto primitive = point.acronym == "RESARE" || point.acronym == "SWPARE" ? 3 : 1;
+            rules.point(point, rule, topmark, primitive, light_text ? *light_text : 0, emit, text);
+            if (!drawn && light) {
                 // Sector and major-light arcs are geometric instructions; retain the
                 // catalogue's local light flare on this point-only rendering pass.
                 EncPoint flare = point;
                 std::erase_if(flare.attributes, [](const auto& item) { return item.first == "VALNMR"; });
-                rules.point(flare, "LightAllAround", 0, emit, text);
+                rules.point(flare, "LightAllAround", std::nullopt, 1, light_text ? *light_text : 0, emit, text);
             }
         } catch (const std::runtime_error& error) {
             ++output.stats.rule_errors;

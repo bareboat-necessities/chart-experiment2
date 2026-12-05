@@ -25,7 +25,7 @@ add_custom_target(chart-shaders DEPENDS ${SHADER_BINARIES})
 add_executable(chart-experiment2
     src/main.cpp src/cache.cpp src/download.cpp src/enc.cpp src/chart1_scene.cpp
     src/portrayal.cpp src/point_portrayal.cpp src/chart1_instructions.cpp src/chart1_patterns.cpp
-    src/pdf_export.cpp src/pdf_symbols.cpp src/vulkan_viewer.cpp)
+    src/palette.cpp src/pdf_export.cpp src/pdf_symbols.cpp src/vulkan_viewer.cpp)
 add_dependencies(chart-experiment2 chart-shaders)
 target_compile_features(chart-experiment2 PRIVATE cxx_std_20)
 set_target_properties(chart-experiment2 PROPERTIES CXX_EXTENSIONS OFF)
@@ -33,7 +33,8 @@ target_compile_options(chart-experiment2 PRIVATE -Wall -Wextra -Wpedantic)
 file(RELATIVE_PATH INSTALLED_SHADERS "${CMAKE_INSTALL_FULL_BINDIR}"
     "${CMAKE_INSTALL_FULL_DATADIR}/chart-experiment2/shaders")
 set(SCENE_INPUTS src/scene.hpp src/enc.cpp src/chart1_scene.cpp src/point_portrayal.cpp
-    src/chart1_instructions.cpp src/chart1_patterns.cpp src/chart1_patterns.hpp src/portrayal.cpp)
+    src/chart1_instructions.cpp src/chart1_patterns.cpp src/chart1_patterns.hpp src/portrayal.cpp
+    src/palette.cpp src/palette.hpp)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SCENE_INPUTS})
 foreach(INPUT IN LISTS SCENE_INPUTS)
     file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${INPUT}" INPUT_HASH)

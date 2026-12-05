@@ -33,7 +33,7 @@ constexpr std::size_t pixel_limit = atlas_width * atlas_height_limit * 4U;
 constexpr std::size_t archive_limit = 4U * 1024U * 1024U;
 constexpr std::size_t sha256_bytes = 32;
 constexpr std::size_t official_symbol_count = 725;
-constexpr std::size_t atlas_entry_count = official_symbol_count + 94 + 5;
+constexpr std::size_t atlas_entry_count = official_symbol_count + chart1_glyph_count;
 constexpr std::string_view bundle_name = "Signed101_PC_2.1.0.zip";
 constexpr std::string_view inner_archive = "S-101/CATALOGUES/101_PC_2.1.0.zip";
 constexpr std::string_view catalogue_prefix = "S-101_Portrayal-Catalogue-2.1.0/PortrayalCatalog/";
@@ -295,22 +295,39 @@ Raster rasterize(std::string name, const std::string& document, const std::strin
     return raster;
 }
 
-CatalogueSymbols read_symbols(std::span<const std::uint8_t> archive) {
-    auto entries = read_catalogue(archive, [](std::string_view name) {
+std::string stylesheet_name(ChartPalette palette) {
+    return std::string("Symbols/") + std::string(palette_name(palette)) + "SvgStyle.css";
+}
+
+PaletteColors read_palette(std::span<const std::uint8_t> archive, ChartPalette palette) {
+    const auto day = std::string(catalogue_prefix) + stylesheet_name(ChartPalette::day);
+    const auto selected = std::string(catalogue_prefix) + stylesheet_name(palette);
+    const auto stylesheets = read_catalogue(archive, [&](std::string_view name) {
+        return name == day || name == selected;
+    });
+    if (!stylesheets.contains(day) || !stylesheets.contains(selected)) {
+        throw std::runtime_error("Incomplete IHO S-101 color table sources");
+    }
+    return PaletteColors(stylesheets.at(day), stylesheets.at(selected));
+}
+
+CatalogueSymbols read_symbols(std::span<const std::uint8_t> archive, ChartPalette palette) {
+    const auto stylesheet = stylesheet_name(palette);
+    auto entries = read_catalogue(archive, [&](std::string_view name) {
         if (!name.starts_with(catalogue_prefix)) {
             return false;
         }
         name.remove_prefix(catalogue_prefix.size());
-        return name == "Symbols/daySvgStyle.css" ||
+        return name == stylesheet ||
                (name.starts_with("Symbols/") && name.ends_with(".svg"));
     });
-    const auto css = entries.find(std::string(catalogue_prefix) + "Symbols/daySvgStyle.css");
+    const auto css = entries.find(std::string(catalogue_prefix) + stylesheet);
     if (css == entries.end() || entries.size() != official_symbol_count + 1U) {
         throw std::runtime_error("Incomplete IHO S-101 atlas sources");
     }
 
     CatalogueSymbols symbols;
-    symbols.day_stylesheet = std::move(css->second);
+    symbols.stylesheet = std::move(css->second);
     symbols.svg.reserve(official_symbol_count);
     for (auto& [path, source] : entries) {
         if (path.ends_with(".svg")) {
@@ -322,14 +339,16 @@ CatalogueSymbols read_symbols(std::span<const std::uint8_t> archive) {
     return symbols;
 }
 
-PortrayalAtlas pack_atlas(std::span<const std::uint8_t> archive) {
-    const auto symbols = read_symbols(archive);
+PortrayalAtlas pack_atlas(std::span<const std::uint8_t> archive, ChartPalette palette,
+                         const PaletteColors& colors) {
+    const auto symbols = read_symbols(archive, palette);
     std::vector<Raster> rasters;
     rasters.reserve(atlas_entry_count);
     for (const auto& [name, source] : symbols.svg) {
-        rasters.push_back(rasterize(name, source, symbols.day_stylesheet));
+        rasters.push_back(rasterize(name, source, symbols.stylesheet));
     }
-    for (auto& glyph : make_chart1_glyphs(portrayal_raster_pixels_per_mm)) {
+    for (auto& glyph : make_chart1_glyphs(portrayal_raster_pixels_per_mm,
+                                         colors.color("CHBLK"), colors.color("CHMGD"))) {
         Raster raster{chart1_glyph_name(glyph.code, glyph.magenta), glyph.width, glyph.height,
                       0, 0, std::move(glyph.rgba)};
         extend_transparent_colors(raster);
@@ -366,6 +385,7 @@ PortrayalAtlas pack_atlas(std::span<const std::uint8_t> archive) {
     }
 
     PortrayalAtlas atlas;
+    atlas.palette = palette;
     atlas.image.width = atlas_width;
     atlas.image.height = static_cast<std::uint32_t>(atlas_height);
     atlas.image.rgba.resize(static_cast<std::size_t>(atlas_width * atlas_height * 4));
@@ -400,6 +420,7 @@ void append_u32(Bytes& output, std::uint32_t value) {
 void save_atlas(const std::filesystem::path& path, PortrayalAtlas& atlas) {
     Bytes output(portrayal_cache_version.begin(), portrayal_cache_version.end());
     output.reserve(atlas.image.rgba.size() + atlas_entry_count * 48U);
+    append_u32(output, static_cast<std::uint32_t>(atlas.palette));
     append_u32(output, atlas.image.width);
     append_u32(output, atlas.image.height);
     append_u32(output, static_cast<std::uint32_t>(atlas.symbols.size()));
@@ -451,7 +472,7 @@ float read_float(std::span<const std::uint8_t>& input) {
     return value;
 }
 
-PortrayalAtlas read_atlas(const std::filesystem::path& path) {
+PortrayalAtlas read_atlas(const std::filesystem::path& path, ChartPalette palette) {
     const auto bytes = read_bytes(path, pixel_limit + atlas_entry_count * 64U);
     if (bytes.size() < sha256_bytes) {
         throw std::runtime_error("Truncated IHO S-101 atlas cache");
@@ -459,11 +480,13 @@ PortrayalAtlas read_atlas(const std::filesystem::path& path) {
     std::span input(bytes.data(), bytes.size() - sha256_bytes);
     const auto digest = sha256(input);
     if (!std::ranges::equal(digest, std::span(bytes).last(sha256_bytes)) ||
-        !std::ranges::equal(consume(input, portrayal_cache_version.size()), portrayal_cache_version)) {
+        !std::ranges::equal(consume(input, portrayal_cache_version.size()), portrayal_cache_version) ||
+        read_u32(input) != static_cast<std::uint32_t>(palette)) {
         throw std::runtime_error("IHO S-101 atlas cache checksum or version mismatch");
     }
 
     PortrayalAtlas atlas;
+    atlas.palette = palette;
     atlas.image.width = read_u32(input);
     atlas.image.height = read_u32(input);
     const auto count = read_u32(input);
@@ -495,7 +518,8 @@ PortrayalAtlas read_atlas(const std::filesystem::path& path) {
 } // namespace
 
 PortrayalAtlas load_portrayal_atlas(const std::filesystem::path& cache_directory,
-                                    const std::filesystem::path& local_catalogue, bool offline) {
+                                    const std::filesystem::path& local_catalogue, bool offline,
+                                    ChartPalette palette) {
     std::filesystem::create_directories(cache_directory);
     auto source_path = local_catalogue;
     Bytes archive;
@@ -524,18 +548,22 @@ PortrayalAtlas load_portrayal_atlas(const std::filesystem::path& cache_directory
         archive = verified_archive(local_catalogue);
     }
 
-    const auto cache_path = cache_directory / (std::string(portrayal_cache_version) + ".atlas");
+    auto colors = read_palette(archive, palette);
+    const auto cache_path = cache_directory / (std::string(portrayal_cache_version) + "-" +
+                                               std::string(palette_name(palette)) + ".atlas");
     if (std::filesystem::exists(cache_path)) {
         try {
-            auto atlas = read_atlas(cache_path);
+            auto atlas = read_atlas(cache_path, palette);
             atlas.catalogue = source_path;
+            atlas.colors = std::move(colors);
             return atlas;
         } catch (const std::runtime_error&) {
             // A partial or stale derived cache can be regenerated from the verified source.
         }
     }
-    auto atlas = pack_atlas(archive);
+    auto atlas = pack_atlas(archive, palette, colors);
     atlas.catalogue = source_path;
+    atlas.colors = std::move(colors);
     save_atlas(cache_path, atlas);
     return atlas;
 }
@@ -557,29 +585,22 @@ std::unordered_map<std::string, std::string> load_catalogue_rules(const std::fil
 
 std::unordered_map<std::string, std::string> load_catalogue_chart1_patterns(
     const std::filesystem::path& path) {
-    constexpr std::array<std::string_view, 17> files{
-        "LineStyles/CHCRDEL1.xml", "LineStyles/CHCRID01.xml", "LineStyles/CHRVDEL2.xml",
-        "LineStyles/CHRVID02.xml", "LineStyles/INDHLT02.xml", "LineStyles/NONHODAT.xml",
-        "LineStyles/QUESMRK1.xml", "LineStyles/SCLBDY51.xml",
-        "AreaFills/DIAMOND1.xml", "AreaFills/OVERSC01.xml", "AreaFills/DQUALA11.xml",
-        "AreaFills/DQUALA21.xml", "AreaFills/DQUALB01.xml", "AreaFills/DQUALC01.xml",
-        "AreaFills/DQUALD01.xml", "AreaFills/DQUALU01.xml", "AreaFills/NODATA03.xml"};
-    const auto entries = read_catalogue(verified_archive(path), [&files](std::string_view name) {
-        return name.starts_with(catalogue_prefix) &&
-               std::ranges::find(files, name.substr(catalogue_prefix.size())) != files.end();
+    auto entries = read_catalogue(verified_archive(path), [](std::string_view name) {
+        if (!name.starts_with(catalogue_prefix) || !name.ends_with(".xml")) {
+            return false;
+        }
+        name.remove_prefix(catalogue_prefix.size());
+        return name.starts_with("LineStyles/") || name.starts_with("AreaFills/");
     });
-    if (entries.size() != files.size()) {
+    // The pinned 2.1.0 catalogue contains 65 line styles and 25 area fills.
+    if (entries.size() != 90) {
         throw std::runtime_error("IHO catalogue lacks the complete Chart 1 line and fill definitions");
     }
-    Entries result;
-    for (const auto& [name, contents] : entries) {
-        result.emplace(std::filesystem::path(name).stem().string(), contents);
-    }
-    return result;
+    return entries;
 }
 
-CatalogueSymbols load_catalogue_symbols(const std::filesystem::path& path) {
-    return read_symbols(verified_archive(path));
+CatalogueSymbols load_catalogue_symbols(const std::filesystem::path& path, ChartPalette palette) {
+    return read_symbols(verified_archive(path), palette);
 }
 
 } // namespace chart

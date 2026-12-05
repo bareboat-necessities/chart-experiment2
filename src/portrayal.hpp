@@ -1,15 +1,17 @@
 #pragma once
 
+#include "palette.hpp"
 #include "scene.hpp"
 
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 
 namespace chart {
 
-inline constexpr std::string_view portrayal_cache_version = "s101-2.1.0-day-v2";
+inline constexpr std::string_view portrayal_cache_version = "s101-2.1.0-atlas-v3";
 inline constexpr std::string_view portrayal_catalogue_url =
     "https://registry.iho.int/cmm/downLoad.do?idx=1138";
 inline constexpr std::string_view portrayal_catalogue_sha256 =
@@ -32,6 +34,8 @@ struct PortrayalAtlas {
     std::filesystem::path catalogue;
     std::string digest;
     bool cache_hit{};
+    ChartPalette palette{ChartPalette::day};
+    PaletteColors colors;
 };
 
 struct MappingStats {
@@ -44,9 +48,21 @@ struct MappingStats {
 
 PortrayalAtlas load_portrayal_atlas(const std::filesystem::path& cache_directory,
                                     const std::filesystem::path& local_catalogue = {},
-                                    bool offline = false);
+                                    bool offline = false, ChartPalette palette = ChartPalette::day);
 
-MappingStats portray(const EncScene& scene, const PortrayalAtlas& atlas,
-                     std::vector<SymbolInstance>& symbols, double safety_depth = 10.0);
+class S101GeometryPortrayal {
+public:
+    explicit S101GeometryPortrayal(const std::filesystem::path& catalogue, double safety_depth = 10.0);
+    ~S101GeometryPortrayal();
+
+    std::vector<std::string> commands(const EncPoint& feature, int primitive);
+
+private:
+    struct Implementation;
+    std::unique_ptr<Implementation> implementation_;
+};
+
+MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
+                     std::vector<SymbolInstance>& symbols, double safety_depth = 10.0, bool chart1 = false);
 
 } // namespace chart

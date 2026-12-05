@@ -46,7 +46,7 @@ double label_baseline() {
     return extents.ascent * portrayal_pixels_per_mm / portrayal_raster_pixels_per_mm;
 }
 
-void draw_text(cairo_t* context, std::string_view name, double baseline) {
+void draw_text(cairo_t* context, std::string_view name, double baseline, const PaletteColors& colors) {
     int code{};
     const auto end = name.data() + name.size();
     const auto parsed = std::from_chars(name.data() + 3, end, code);
@@ -54,10 +54,9 @@ void draw_text(cairo_t* context, std::string_view name, double baseline) {
         throw std::runtime_error("Invalid Chart 1 PDF glyph " + std::string(name));
     }
     set_chart_font(context, portrayal_pixels_per_mm);
-    const bool magenta = name.starts_with("$M_");
-    cairo_set_source_rgb(context, magenta ? chart1_magenta_red / 255.0 : 0.0,
-                         magenta ? chart1_magenta_green / 255.0 : 0.0,
-                         magenta ? chart1_magenta_blue / 255.0 : 0.0);
+    const auto color = colors.color(name.starts_with("$M_") ? "CHMGD" : "CHBLK");
+    cairo_set_source_rgb(context, (color & 0xffU) / 255.0, ((color >> 8U) & 0xffU) / 255.0,
+                         ((color >> 16U) & 0xffU) / 255.0);
     cairo_move_to(context, 0, baseline);
     const char text[]{static_cast<char>(code), '\0'};
     cairo_show_text(context, text);
@@ -83,8 +82,8 @@ void draw_svg(cairo_t* context, Entry& entry, const CatalogueSymbols& bundle) {
         entry.svg.reset(rsvg_handle_new_from_data(reinterpret_cast<const guint8*>(document.data()),
                                                    document.size(), &error));
         if (!entry.svg ||
-            !rsvg_handle_set_stylesheet(entry.svg.get(), reinterpret_cast<const guint8*>(bundle.day_stylesheet.data()),
-                                       bundle.day_stylesheet.size(), &error)) {
+            !rsvg_handle_set_stylesheet(entry.svg.get(), reinterpret_cast<const guint8*>(bundle.stylesheet.data()),
+                                       bundle.stylesheet.size(), &error)) {
             svg_error(entry.name, error);
         }
         RsvgLength width{};
@@ -102,7 +101,8 @@ void draw_svg(cairo_t* context, Entry& entry, const CatalogueSymbols& bundle) {
 } // namespace
 
 struct PdfSymbols::Assets {
-    explicit Assets(const PortrayalAtlas& atlas) : catalogue(load_catalogue_symbols(atlas.catalogue)) {
+    explicit Assets(const PortrayalAtlas& atlas)
+        : catalogue(load_catalogue_symbols(atlas.catalogue, atlas.palette)), colors(atlas.colors) {
         entries.reserve(atlas.symbols.size());
         exact.reserve(atlas.symbols.size());
         for (const auto& [name, placement] : atlas.symbols) {
@@ -127,6 +127,7 @@ struct PdfSymbols::Assets {
     }
 
     CatalogueSymbols catalogue;
+    const PaletteColors& colors;
     double baseline = label_baseline();
     std::vector<Entry> entries;
     std::unordered_map<std::uint64_t, std::size_t> exact;
@@ -153,7 +154,7 @@ void PdfSymbols::draw(cairo_t* context, const SymbolInstance& instance) {
     cairo_translate(context, -(instance.u0 - atlas.u0) * pixels_per_u,
                      -(instance.v0 - atlas.v0) * pixels_per_v);
     if (is_chart_text(entry.name)) {
-        draw_text(context, entry.name, assets_->baseline);
+        draw_text(context, entry.name, assets_->baseline, assets_->colors);
     } else {
         draw_svg(context, entry, assets_->catalogue);
     }

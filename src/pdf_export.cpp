@@ -24,6 +24,7 @@ constexpr double points_per_display_pixel = 72.0 / 96.0;
 constexpr double metres_per_point = 0.0254 / 72.0;
 constexpr double longest_page_side = 1275.0;
 constexpr double shortest_page_side = 144.0;
+constexpr double maximum_pdf_page_side = 14'400.0;
 constexpr double margin = 18.0;
 
 class PdfFile {
@@ -95,15 +96,20 @@ struct Page {
     double y(double world_y) const { return origin_y - world_y * scale; }
 };
 
-Page fit_page(const ChartBounds& bounds) {
+Page fit_page(const ChartBounds& bounds, double scale_denominator) {
     const auto width = static_cast<double>(bounds.max_x) - bounds.min_x;
     const auto height = static_cast<double>(bounds.max_y) - bounds.min_y;
     if (!std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0) {
         throw std::runtime_error("Cannot export a chart with invalid bounds");
     }
-    const double scale = (longest_page_side - 2.0 * margin) / std::max(width, height);
+    const double scale = scale_denominator == 0
+        ? (longest_page_side - 2.0 * margin) / std::max(width, height)
+        : 1.0 / (scale_denominator * metres_per_point);
     const auto page_width = std::max(shortest_page_side, width * scale + 2.0 * margin);
     const auto page_height = std::max(shortest_page_side, height * scale + 2.0 * margin);
+    if (!(scale > 0) || page_width > maximum_pdf_page_side || page_height > maximum_pdf_page_side) {
+        throw std::invalid_argument("PDF page scale is outside the supported range");
+    }
     const auto center_x = static_cast<double>(bounds.min_x) + width / 2.0;
     const auto center_y = static_cast<double>(bounds.min_y) + height / 2.0;
     return {page_width, page_height, scale, page_width / 2.0 - center_x * scale,
@@ -185,11 +191,11 @@ void draw_symbols(cairo_t* context, const Page& page, const std::vector<SymbolIn
 } // namespace
 
 void export_pdf(const std::filesystem::path& destination, const RenderScene& scene,
-                const PortrayalAtlas& atlas, std::string_view title) {
+                const PortrayalAtlas& atlas, std::string_view title, double scale_denominator) {
     if (scene.triangles.size() % 3 != 0 || scene.lines.size() % 2 != 0) {
         throw std::runtime_error("Cannot export an incomplete chart geometry batch");
     }
-    const auto page = fit_page(scene.bounds);
+    const auto page = fit_page(scene.bounds, scale_denominator);
     PdfFile file(destination);
     {
         using Surface = std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)>;
@@ -203,7 +209,7 @@ void export_pdf(const std::filesystem::path& destination, const RenderScene& sce
         const Context context(cairo_create(surface.get()), &cairo_destroy);
         check_cairo(cairo_status(context.get()));
 
-        set_color(context.get(), rgba(147, 174, 187));
+        set_color(context.get(), scene.background);
         cairo_paint(context.get());
         draw_triangles(context.get(), page, scene.triangles);
         draw_lines(context.get(), page, scene.lines);

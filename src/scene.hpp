@@ -48,6 +48,9 @@ struct Sounding {
     float depth;
     float max_scale{};     // SCAMIN denominator; zero when unbounded.
     float world_units_per_pixel{};
+    std::uint32_t vertical_quality{};
+    std::uint32_t vertical_technique{};
+    std::uint32_t status{};
 };
 
 struct EncScene {
@@ -87,6 +90,7 @@ struct RenderScene {
     std::vector<ChartVertex> lines;
     std::vector<SymbolInstance> symbols;
     AtlasImage atlas;
+    std::uint32_t background{rgba(147, 174, 187)};
 };
 
 } // namespace chart

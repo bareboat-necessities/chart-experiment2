@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -9,9 +10,7 @@ namespace chart {
 
 inline constexpr float chart1_reference_text_mm = 3.51F;
 inline constexpr char chart1_font_family[] = "DejaVu Sans Mono";
-inline constexpr std::uint8_t chart1_magenta_red = 0xC0;
-inline constexpr std::uint8_t chart1_magenta_green = 0x45;
-inline constexpr std::uint8_t chart1_magenta_blue = 0xD1;
+inline constexpr std::size_t chart1_glyph_count = 2U * ('~' - '!' + 1U);
 
 struct Chart1PointInstruction {
     std::string symbol;
@@ -36,6 +35,7 @@ struct Chart1Glyph {
 };
 
 // All glyphs have the same bitmap dimensions. Use width as the advance for spaces.
-std::vector<Chart1Glyph> make_chart1_glyphs(int raster_pixels_per_mm);
+std::vector<Chart1Glyph> make_chart1_glyphs(int raster_pixels_per_mm, std::uint32_t normal_color,
+                                           std::uint32_t magenta_color);
 
 } // namespace chart

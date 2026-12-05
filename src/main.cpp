@@ -11,6 +11,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <iterator>
@@ -46,6 +47,8 @@ struct Options {
     fs::path catalogue;
     fs::path chart1_archive;
     fs::path pdf;
+    ChartPalette palette{ChartPalette::day};
+    double pdf_scale{};
     bool refresh{};
     bool offline{};
     bool prepare_only{};
@@ -72,6 +75,8 @@ Options
   --refresh             Retrieve a fresh copy of the selected remote chart
   --prepare-only        Build or check the cache without opening a window
   --pdf FILE            Export the selected chart as a vector PDF and exit
+  --pdf-scale N         Export at 1:N scale, for example 14000 for a Chart 1 detail
+  --palette NAME        S-101 day, dusk or night palette (default: day)
   --frames N            Close after N presented frames
   -h, --help            Show this help
 )";
@@ -129,6 +134,24 @@ Options parse_options(int argc, char** argv) {
             options.prepare_only = true;
         } else if (arg == "--pdf") {
             options.pdf = value();
+        } else if (arg == "--pdf-scale") {
+            const auto scale = value();
+            const auto [end, error] = std::from_chars(scale.data(), scale.data() + scale.size(), options.pdf_scale);
+            if (error != std::errc{} || end != scale.data() + scale.size() ||
+                !std::isfinite(options.pdf_scale) || options.pdf_scale <= 0) {
+                throw std::invalid_argument("--pdf-scale requires a positive scale denominator");
+            }
+        } else if (arg == "--palette") {
+            const auto name = value();
+            if (name == "day") {
+                options.palette = ChartPalette::day;
+            } else if (name == "dusk") {
+                options.palette = ChartPalette::dusk;
+            } else if (name == "night") {
+                options.palette = ChartPalette::night;
+            } else {
+                throw std::invalid_argument("--palette requires day, dusk or night");
+            }
         } else if (arg == "--frames") {
             const auto count = value();
             const auto [end, error] = std::from_chars(count.data(), count.data() + count.size(), options.frames);
@@ -151,6 +174,9 @@ Options parse_options(int argc, char** argv) {
     }
     if (!options.pdf.empty() && (options.prepare_only || options.list_panels || options.frames != 0)) {
         throw std::invalid_argument("--pdf is mutually exclusive with --prepare-only, --list-panels and --frames");
+    }
+    if (options.pdf_scale != 0 && options.pdf.empty()) {
+        throw std::invalid_argument("--pdf-scale requires --pdf");
     }
     if (!options.help && options.cache.empty()) {
         options.cache = default_cache_directory();
@@ -225,7 +251,7 @@ int run(const Options& options) {
     if (options.list_panels) {
         return 0;
     }
-    auto atlas = load_portrayal_atlas(options.cache / "portrayal", options.catalogue, options.offline);
+    auto atlas = load_portrayal_atlas(options.cache / "portrayal", options.catalogue, options.offline, options.palette);
     std::cout << "Portrayal atlas cache " << (atlas.cache_hit ? "hit" : "miss") << " ("
               << atlas.symbols.size() << " entries, " << atlas.image.width << 'x' << atlas.image.height << ")\n";
     const std::string render_version = std::string(CHART_SCENE_VERSION) + ':' + atlas.digest;
@@ -235,18 +261,27 @@ int run(const Options& options) {
     RenderScene scene;
     const bool full_chart1 = cells.size() > 1;
     const auto id = full_chart1 ? "S-57 Chart 1" : cells.front().stem().string();
+    const bool chart1 = full_chart1 || std::ranges::find(chart1_panels, canonical_panel(id)) != chart1_panels.end();
     if (cached) {
         std::cout << "Scene cache hit " << id << '\n';
         scene = std::move(*cached);
     } else {
         std::cout << "Scene cache miss " << id << '\n';
         std::optional<Chart1Patterns> patterns;
-        if (full_chart1 || std::ranges::find(chart1_panels, canonical_panel(id)) != chart1_panels.end()) {
+        if (chart1) {
             patterns = read_chart1_patterns(atlas.catalogue);
+            patterns->palette = atlas.colors;
         }
         const auto* chart1_patterns = patterns ? &*patterns : nullptr;
         auto enc = full_chart1 ? read_chart1(cells, chart1_patterns) : read_enc(cells.front(), nullptr, chart1_patterns);
-        const auto stats = portray(enc, atlas, scene.symbols);
+        if (!chart1 && options.palette != ChartPalette::day) {
+            for (auto* vertices : {&enc.triangles, &enc.lines}) {
+                for (auto& vertex : *vertices) {
+                    vertex.color = atlas.colors.from_day(vertex.color);
+                }
+            }
+        }
+        const auto stats = portray(enc, atlas, scene.symbols, 10.0, chart1);
         std::cout << "Mapped " << stats.mapped_points << " points and " << stats.sounding_labels << " soundings"
                   << " (" << stats.unsupported_points << " unsupported points, " << stats.rule_errors
                   << " rule errors, " << stats.missing_symbols << " missing symbols)\n";
@@ -261,6 +296,7 @@ int run(const Options& options) {
         }
         write_scene_cache(cache_file, scene);
     }
+    scene.background = atlas.colors.color("NODTA");
     const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started);
     std::cout << id << " ready in " << duration.count() << " ms (" << cells.size()
@@ -268,7 +304,7 @@ int run(const Options& options) {
               << " triangles, " << scene.lines.size() / 2 << " line segments, " << scene.symbols.size()
               << " symbol instances)\n" << std::flush;
     if (!options.pdf.empty()) {
-        export_pdf(options.pdf, scene, atlas, id);
+        export_pdf(options.pdf, scene, atlas, id, options.pdf_scale);
         std::cout << "Wrote vector PDF " << options.pdf.string() << '\n';
     } else if (!options.prepare_only) {
         scene.atlas = std::move(atlas.image);

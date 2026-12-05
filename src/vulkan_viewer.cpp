@@ -894,7 +894,10 @@ private:
         check(vkBeginCommandBuffer(command_, &command), "Vulkan frame command buffer begin");
         const bool srgb = is_srgb(swapchain_format_);
         VkClearValue clear{};
-        std::array background{147.0F / 255.0F, 174.0F / 255.0F, 187.0F / 255.0F, 1.0F};
+        const auto channel = [color = scene_.background](unsigned int shift) {
+            return static_cast<float>((color >> shift) & 0xffU) / 255.0F;
+        };
+        std::array background{channel(0), channel(8), channel(16), 1.0F};
         if (srgb) {
             std::transform(background.begin(), background.end(), background.begin(), srgb_to_linear);
         }

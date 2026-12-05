@@ -162,7 +162,8 @@ std::vector<Chart1PointInstruction> parse_chart1_point_instructions(std::string_
     return result;
 }
 
-std::vector<Chart1Glyph> make_chart1_glyphs(int raster_pixels_per_mm) {
+std::vector<Chart1Glyph> make_chart1_glyphs(int raster_pixels_per_mm, std::uint32_t normal_color,
+                                           std::uint32_t magenta_color) {
     if (raster_pixels_per_mm < 1 || raster_pixels_per_mm > 64) {
         throw std::invalid_argument("Invalid raster scale for Chart 1 text");
     }
@@ -188,8 +189,7 @@ std::vector<Chart1Glyph> make_chart1_glyphs(int raster_pixels_per_mm) {
     const auto stride = cairo_image_surface_get_stride(surface.get());
 
     std::vector<Chart1Glyph> glyphs;
-    constexpr std::string_view magenta_glyphs = "V-AIS";
-    glyphs.reserve(94 + magenta_glyphs.size());
+    glyphs.reserve(chart1_glyph_count);
     for (char code = '!'; code <= '~'; ++code) {
         cairo_set_operator(context.get(), CAIRO_OPERATOR_CLEAR);
         cairo_paint(context.get());
@@ -206,21 +206,23 @@ std::vector<Chart1Glyph> make_chart1_glyphs(int raster_pixels_per_mm) {
                           std::vector<std::uint8_t>(static_cast<std::size_t>(width) * height * 4)};
         for (int y = 0; y < height; ++y) {
             for (int x = 0; x < width; ++x) {
-                glyph.rgba[(static_cast<std::size_t>(y) * width + x) * 4 + 3] = alpha[y * stride + x];
+                auto* pixel = glyph.rgba.data() + (static_cast<std::size_t>(y) * width + x) * 4;
+                pixel[0] = static_cast<std::uint8_t>(normal_color);
+                pixel[1] = static_cast<std::uint8_t>(normal_color >> 8U);
+                pixel[2] = static_cast<std::uint8_t>(normal_color >> 16U);
+                pixel[3] = alpha[y * stride + x];
             }
         }
 
-        if (magenta_glyphs.find(code) != std::string_view::npos) {
-            auto magenta = glyph;
-            magenta.magenta = true;
-            for (std::size_t pixel = 0; pixel < magenta.rgba.size(); pixel += 4) {
-                magenta.rgba[pixel] = chart1_magenta_red;
-                magenta.rgba[pixel + 1] = chart1_magenta_green;
-                magenta.rgba[pixel + 2] = chart1_magenta_blue;
-            }
-            glyphs.push_back(std::move(magenta));
+        auto magenta = glyph;
+        magenta.magenta = true;
+        for (std::size_t pixel = 0; pixel < magenta.rgba.size(); pixel += 4) {
+            magenta.rgba[pixel] = static_cast<std::uint8_t>(magenta_color);
+            magenta.rgba[pixel + 1] = static_cast<std::uint8_t>(magenta_color >> 8U);
+            magenta.rgba[pixel + 2] = static_cast<std::uint8_t>(magenta_color >> 16U);
         }
         glyphs.push_back(std::move(glyph));
+        glyphs.push_back(std::move(magenta));
     }
     return glyphs;
 }

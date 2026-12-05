@@ -1,5 +1,6 @@
 #include "chart1_patterns.hpp"
 
+#include "portrayal.hpp"
 #include "portrayal_bundle.hpp"
 
 #include <libxml/parser.h>
@@ -54,7 +55,7 @@ double numeric(std::string_view value, double minimum = 0.0) {
     const auto parsed = std::from_chars(value.data(), end, result);
     if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(result) ||
         result < minimum || result > 1000) {
-        throw std::runtime_error("Invalid IHO Chart 1 portrayal dimension");
+        throw std::runtime_error("Invalid IHO Chart 1 portrayal dimension " + std::string(value));
     }
     return result;
 }
@@ -68,17 +69,15 @@ Chart1Stroke read_stroke(const xmlNode* element) {
     stroke.width = numeric(attribute(pen, "width"));
     for (auto* node = element->children; node; node = node->next) {
         if (named(node, "dash")) {
-            stroke.dashes.push_back({numeric(content(child(node, "start"))),
-                                     numeric(content(child(node, "length")))});
+            const auto start = numeric(content(child(node, "start")));
+            const auto length = numeric(content(child(node, "length")), -1000);
+            // A negative length extends backward from start (e.g. FERYRT01).
+            stroke.dashes.push_back({start + std::min(length, 0.0), std::abs(length)});
         } else if (named(node, "symbol")) {
-            if (!stroke.glyph.empty()) {
-                throw std::runtime_error("Unexpected multiple glyphs in a Chart 1 line stroke");
-            }
-            stroke.glyph = attribute(node, "reference");
-            stroke.glyph_position = numeric(content(child(node, "position")));
+            stroke.symbols.push_back({attribute(node, "reference"), numeric(content(child(node, "position")))});
         }
     }
-    if (!stroke.glyph.empty() && stroke.interval <= 0.0) {
+    if (!stroke.symbols.empty() && stroke.interval <= 0.0) {
         throw std::runtime_error("IHO Chart 1 line glyph has no repeat interval");
     }
     return stroke;
@@ -89,7 +88,8 @@ Chart1Stroke read_stroke(const xmlNode* element) {
 Chart1Patterns read_chart1_patterns(const std::filesystem::path& catalogue) {
     Chart1Patterns result;
     const auto entries = load_catalogue_chart1_patterns(catalogue);
-    for (const auto& [name, xml] : entries) {
+    for (const auto& [asset, xml] : entries) {
+        const auto name = std::filesystem::path(asset).stem().string();
         const Document document(xmlReadMemory(xml.data(), static_cast<int>(xml.size()), name.c_str(),
                                               nullptr, XML_PARSE_NONET), xmlFreeDoc);
         if (!document) {
@@ -125,6 +125,7 @@ Chart1Patterns read_chart1_patterns(const std::filesystem::path& catalogue) {
             throw std::runtime_error("Unexpected IHO Chart 1 portrayal definition " + name);
         }
     }
+    result.geometry_portrayal = std::make_shared<S101GeometryPortrayal>(catalogue);
     return result;
 }
 
