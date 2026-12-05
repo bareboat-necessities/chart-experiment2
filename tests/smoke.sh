@@ -123,6 +123,7 @@ check_portrayals_differ depths-panel depths-no-labels 'Optional contour labels o
 check_vector_pdf depths-shallow-pattern 'quality of data' --panel AA5C1HIO --shallow-pattern on
 check_portrayals_differ depths-panel depths-shallow-pattern 'Shallow pattern on and off' 500
 "${CHART_TEST_PYTHON:-python3}" "$test_dir/shallow_pattern.py" "$viewer" "$cache_dir" "$work_dir"
+"${CHART_TEST_PYTHON:-python3}" -B "$test_dir/place_names.py" --check "$viewer" "$cache_dir" "$work_dir/place-names"
 "${CHART_TEST_PYTHON:-python3}" "$test_dir/isogonic.py" "$viewer" "$cache_dir" "$work_dir"
 "${CHART_TEST_PYTHON:-python3}" "$test_dir/sector_lights.py" --check "$viewer" "$cache_dir" "$work_dir"
 check_vector_pdf route-panel '090 deg' --panel AA5C1MOO --pdf-scale 14000

@@ -3,6 +3,7 @@
 #include "chart1_patterns.hpp"
 #include "chart_projection.hpp"
 #include "feature_info.hpp"
+#include "feature_names.hpp"
 #include "portrayal.hpp"
 #include "portrayal_dates.hpp"
 #include "safety_edges.hpp"
@@ -131,14 +132,14 @@ bool empty_number(const OGRFeature& feature, int index) {
     return (type == OFTInteger || type == OFTReal) && feature.GetFieldAsDouble(index) == s57_empty_number;
 }
 
-std::string_view date_field(const OGRFeature& feature, const char* name) {
+std::string_view text_field(const OGRFeature& feature, const char* name) {
     const int index = feature.GetFieldIndex(name);
     return index >= 0 && feature.IsFieldSetAndNotNull(index) ? feature.GetFieldAsString(index) : "";
 }
 
 bool visible_on_dates(const OGRFeature& feature, const std::optional<PortrayalDateRange>& selection) {
-    return !selection || date_portrayal({date_field(feature, "DATSTA"), date_field(feature, "DATEND"),
-                                         date_field(feature, "PERSTA"), date_field(feature, "PEREND")}, selection).visible;
+    return !selection || date_portrayal({text_field(feature, "DATSTA"), text_field(feature, "DATEND"),
+                                         text_field(feature, "PERSTA"), text_field(feature, "PEREND")}, selection).visible;
 }
 
 Color depth_color(const OGRFeature& feature, double safety_contour) {
@@ -179,6 +180,68 @@ struct PositionedText {
     bool magenta{};
 };
 
+struct PlaceName {
+    std::optional<XY> anchor;
+    std::vector<XY> repeats;
+    double extent{-1.0};
+
+    bool consider(XY position, double size) {
+        if (finite(position) && size > extent) {
+            anchor = position;
+            extent = size;
+            repeats.clear();
+            return true;
+        }
+        return false;
+    }
+
+    void repeat(XY position, double spacing) {
+        const auto nearby = [&](XY existing) {
+            return std::hypot(position.x - existing.x, position.y - existing.y) < 0.75 * spacing;
+        };
+        if (finite(position) && !nearby(*anchor) && std::ranges::none_of(repeats, nearby)) {
+            repeats.push_back(position);
+        }
+    }
+};
+
+int fairway_sections(double span, double spacing) {
+    // Leave room for the name at compilation scale and cap work on very long channels.
+    constexpr int max_sections = 5;
+    return std::max(1, static_cast<int>(std::min(span / spacing, static_cast<double>(max_sections))));
+}
+
+constexpr double fairway_label_spacing_mm = 65.0;
+
+bool geographic_name_class(std::string_view acronym) {
+    static constexpr std::string_view classes[]{
+        "LNDARE", "LNDRGN", "BUAARE", "SEAARE", "RIVERS", "LAKARE", "CANALS",
+        "DOCARE", "HRBARE", "FAIRWY", "ACHARE", "ACHBRT", "RESARE", "BRIDGE", "LNDMRK", "BUISGL",
+    };
+    return std::ranges::find(classes, acronym) != std::end(classes);
+}
+
+std::string catalogue_text_instruction(const PositionedText& text) {
+    std::string escaped;
+    escaped.reserve(text.label.size());
+    for (const auto ch : text.label) {
+        if (ch == '\'') {
+            escaped += "''";
+        } else if (static_cast<unsigned char>(ch) >= ' ' && ch != '\x7f') {
+            escaped += ch;
+        }
+    }
+    if (escaped.empty()) return {};
+
+    const auto font_size = (text.font_size < 10 ? "0" : "") + std::to_string(text.font_size);
+    const auto body_mm = text.font_size * (chart1_reference_text_mm / 10.0F);
+    return "TX('" + escaped + "'," + std::to_string(text.horizontal) + ',' +
+        std::to_string(text.vertical) + ",2,'151" + font_size + "'," +
+        std::to_string(text.offset_x / body_mm) + ',' +
+        std::to_string(text.offset_y / body_mm) + ',' +
+        (text.magenta ? "CHMGD" : "CHBLK") + ",23)";
+}
+
 using SourcePosition = std::pair<double, double>;
 using SourceSegment = std::array<SourcePosition, 2>;
 
@@ -201,6 +264,7 @@ struct Style {
     std::vector<PositionedSymbol> catalogue_symbols{};
     std::vector<PositionedText> catalogue_text{};
     const ApproximateBoundary* approximate_boundary{};
+    PlaceName* place_name{};
 };
 
 Color chart_one_color(std::string_view token, const Chart1Patterns* patterns = nullptr) {
@@ -746,7 +810,41 @@ public:
             }
             style.edge = 0;
         }
+        const auto name = !settings_.chart_one && primitive >= 2 && primitive <= 3 &&
+                                  geographic_name_class(acronym)
+            ? encoded_feature_name(text_field(feature, "OBJNAM"), text_field(feature, "NOBJNM"))
+            : std::string{};
+        if (name.empty()) {
+            read_geometry(*geometry, acronym, feature, style);
+            return;
+        }
+
+        PlaceName placement;
+        style.place_name = &placement;
+        PositionedText name_text{.label = name, .offset_y = 0};
+        const auto berth_name = acronym == "ACHBRT" ? "Nr " + name : std::string{};
+        bool has_catalogue_style = false;
+        std::erase_if(style.catalogue_text, [&](const PositionedText& text) {
+            const auto label = encoded_feature_name(text.label);
+            if (label != name && (berth_name.empty() || label != berth_name)) return false;
+            if (!has_catalogue_style) {
+                name_text = text;
+                name_text.label = label == name ? name : berth_name;
+                has_catalogue_style = true;
+            }
+            return true;
+        });
+        if (!has_catalogue_style && (acronym == "ACHARE" || acronym == "SEAARE")) {
+            name_text.font_size = 8;
+        }
         read_geometry(*geometry, acronym, feature, style);
+        if (placement.anchor) {
+            const auto instruction = catalogue_text_instruction(name_text);
+            add_chart_instruction(*placement.anchor, feature, instruction, true, 0, name, acronym);
+            for (const auto anchor : placement.repeats) {
+                add_chart_instruction(anchor, feature, instruction, true, 0, name, acronym);
+            }
+        }
     }
 
     void add_safety_boundary(const OGRLineString& source, bool dashed) {
@@ -1019,7 +1117,7 @@ private:
             if (collect_hazards && underwater_hazard(acronym)) {
                 hazard_line(*geometry.toLineString(), acronym, feature);
             }
-            if (!style.catalogue_symbols.empty() || !style.catalogue_text.empty()) {
+            if (!style.catalogue_symbols.empty() || !style.catalogue_text.empty() || style.place_name) {
                 OGRLineString projected;
                 const auto& curve = *geometry.toLineString();
                 for (int index = 0; index < curve.getNumPoints(); ++index) {
@@ -1030,8 +1128,19 @@ private:
                 }
                 OGRPoint middle;
                 if (projected.getNumPoints() >= 2) {
-                    projected.Value(projected.get_Length() * 0.5, &middle);
-                    catalogue_marks({middle.getX(), middle.getY()}, feature, style);
+                    const auto length = projected.get_Length();
+                    projected.Value(length * 0.5, &middle);
+                    const XY center{middle.getX(), middle.getY()};
+                    if (style.place_name && style.place_name->consider(center, length) && acronym == "FAIRWY") {
+                        const auto spacing = fairway_label_spacing_mm * metres_per_mm_;
+                        const auto sections = fairway_sections(length, spacing);
+                        for (int section = 0; sections > 1 && section < sections; ++section) {
+                            OGRPoint alternate;
+                            projected.Value(length * (section + 0.5) / sections, &alternate);
+                            style.place_name->repeat({alternate.getX(), alternate.getY()}, spacing);
+                        }
+                    }
+                    catalogue_marks(center, feature, style);
                 }
             }
             break;
@@ -1144,11 +1253,16 @@ private:
     }
 
     void add_chart_instruction(XY position, const OGRFeature& feature, std::string instruction,
-                               bool catalogue_text = false, int max_scale = 0) {
+                               bool catalogue_text = false, int max_scale = 0,
+                               std::string_view place_name = {}, std::string_view place_class = {}) {
         EncPoint point{static_cast<float>(position.x), static_cast<float>(position.y), "NEWOBJ", {}};
         point.attributes.emplace_back("SYMINS", std::move(instruction));
         if (catalogue_text) {
             point.attributes.emplace_back("S101_TEXT", "1");
+        }
+        if (!place_name.empty()) {
+            point.attributes.emplace_back("ENC_PLACE_NAME", place_name);
+            point.attributes.emplace_back("ENC_PLACE_CLASS", place_class);
         }
         auto scamin = number(feature, "SCAMIN").value_or(0.0);
         if (max_scale > 0 && (scamin <= 0 || max_scale < scamin)) {
@@ -1171,27 +1285,10 @@ private:
         }
         std::string text_block;
         for (const auto& text : style.catalogue_text) {
-            std::string escaped;
-            escaped.reserve(text.label.size());
-            for (const auto ch : text.label) {
-                if (ch == '\'') {
-                    escaped += "''";
-                } else if (static_cast<unsigned char>(ch) >= ' ' && ch != '\x7f') {
-                    escaped += ch;
-                }
-            }
-            if (!escaped.empty()) {
-                const auto font_size = (text.font_size < 10 ? "0" : "") + std::to_string(text.font_size);
-                const auto body_mm = text.font_size * (chart1_reference_text_mm / 10.0F);
-                if (!text_block.empty()) {
-                    text_block += ';';
-                }
-                text_block += "TX('" + escaped + "'," + std::to_string(text.horizontal) + ',' +
-                    std::to_string(text.vertical) + ",2,'151" + font_size + "'," +
-                    std::to_string(text.offset_x / body_mm) + ',' +
-                    std::to_string(text.offset_y / body_mm) + ',' +
-                    (text.magenta ? "CHMGD" : "CHBLK") + ",23)";
-            }
+            const auto instruction = catalogue_text_instruction(text);
+            if (instruction.empty()) continue;
+            if (!text_block.empty()) text_block += ';';
+            text_block += instruction;
         }
         if (!text_block.empty()) {
             add_chart_instruction(center, feature, std::move(text_block), true);
@@ -1397,7 +1494,8 @@ private:
         }
 
         if (!style.fill && !style.surface_symbol && style.pattern_fill.empty() &&
-            style.catalogue_fills.empty() && style.catalogue_symbols.empty() && style.catalogue_text.empty()) {
+            style.catalogue_fills.empty() && style.catalogue_symbols.empty() && style.catalogue_text.empty() &&
+            !style.place_name) {
             return;
         }
         OGRPolygon projected;
@@ -1495,20 +1593,57 @@ private:
             rejected_polygons_ += output.size() == start;
         }
 
-        if (!style.catalogue_symbols.empty() || !style.catalogue_text.empty()) {
-            const GeosGeometry location(GEOSPointOnSurface_r(ctx, shape.get()), GeosDeleter{ctx});
+        GeosGeometry location(nullptr, GeosDeleter{ctx});
+        const bool catalogue_marks_present = !style.catalogue_symbols.empty() || !style.catalogue_text.empty();
+        if (catalogue_marks_present || style.place_name || style.surface_symbol) {
+            location.reset(GEOSPointOnSurface_r(ctx, shape.get()));
             XY position{};
-            if (location && GEOSGeomGetX_r(ctx, location.get(), &position.x) &&
+            if ((catalogue_marks_present || style.place_name) && location &&
+                GEOSGeomGetX_r(ctx, location.get(), &position.x) &&
                 GEOSGeomGetY_r(ctx, location.get(), &position.y) && finite(position)) {
+                double area = 0;
+                if (style.place_name && GEOSArea_r(ctx, shape.get(), &area) &&
+                    style.place_name->consider(position, area) && acronym == "FAIRWY") {
+                    fairway_area_labels(polygon, shape.get(), *style.place_name);
+                }
                 catalogue_marks(position, feature, style);
             }
         }
         if (style.surface_symbol) {
-            GeosGeometry location(GEOSPointOnSurface_r(ctx, shape.get()), GeosDeleter{ctx});
             place_symbol(std::move(shape), location, acronym, feature);
         } else if (acronym == "DEPARE") {
             if (const auto minimum = number(feature, "DRVAL1")) {
                 surrounding_depths_.area(std::move(shape), *minimum);
+            }
+        }
+    }
+
+    void fairway_area_labels(const OGRPolygon& polygon, const GEOSGeometry* shape, PlaceName& name) const {
+        OGREnvelope bounds;
+        polygon.getEnvelope(&bounds);
+        const double width = bounds.MaxX - bounds.MinX;
+        const double height = bounds.MaxY - bounds.MinY;
+        const bool horizontal = width >= height;
+        const double span = std::max(width, height);
+        const auto spacing = fairway_label_spacing_mm * metres_per_mm_;
+        const auto sections = fairway_sections(span, spacing);
+        if (sections < 2) return;
+
+        // Take an interior point in each strip so a partial view can still show the channel name.
+        const auto ctx = geos_.context;
+        for (int section = 0; section < sections; ++section) {
+            const auto start = span * section / sections;
+            const auto end = span * (section + 1) / sections;
+            GeosGeometry clipped(GEOSClipByRect_r(ctx, shape,
+                bounds.MinX + (horizontal ? start : 0), bounds.MinY + (horizontal ? 0 : start),
+                horizontal ? bounds.MinX + end : bounds.MaxX, horizontal ? bounds.MaxY : bounds.MinY + end),
+                GeosDeleter{ctx});
+            if (!clipped) continue;
+            const GeosGeometry location(GEOSPointOnSurface_r(ctx, clipped.get()), GeosDeleter{ctx});
+            XY position{};
+            if (location && GEOSGeomGetX_r(ctx, location.get(), &position.x) &&
+                GEOSGeomGetY_r(ctx, location.get(), &position.y) && GEOSContains_r(ctx, shape, location.get()) == 1) {
+                name.repeat(position, spacing);
             }
         }
     }
