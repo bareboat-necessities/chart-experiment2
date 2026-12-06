@@ -51,6 +51,20 @@ if [ -n "${CHART_GEOMETRY_TEST:-}" ]; then
     "$CHART_GEOMETRY_TEST" "${catalogues[0]}"
 fi
 
+# Prepare the catalogue once, then portray in another palette with neither the
+# network nor the catalogue ZIP: only the prepared rules and atlases remain.
+prepared_cache="$work_dir/prepared"
+mkdir -p "$prepared_cache/portrayal"
+cp "$cache_dir/portrayal/Signed101_PC_2.1.0.zip" "$prepared_cache/portrayal/"
+cp -R "$cache_dir/sources" "$prepared_cache/"
+run_and_record "$work_dir/prepare-catalogue.log" "$viewer" --cache-dir "$prepared_cache" --offline --prepare-catalogue
+grep -Fq '(3 atlas(es) built' "$work_dir/prepare-catalogue.log"
+rm "$prepared_cache/portrayal/Signed101_PC_2.1.0.zip"
+run_and_record "$work_dir/prepared-night.log" "$viewer" --cache-dir "$prepared_cache" --offline --cell US5BOSCD \
+    --palette night --prepare-only
+grep -Fq 'Portrayal atlas cache hit' "$work_dir/prepared-night.log"
+grep -Fq ', 0 rule errors, 0 missing symbols)' "$work_dir/prepared-night.log"
+
 check_vector_pdf() {
     local name=$1 expected_label=$2
     shift 2

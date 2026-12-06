@@ -667,7 +667,10 @@ public:
     explicit SurroundingDepths(GEOSContextHandle_t context) : context_(context) {}
 
     void area(GeosGeometry shape, double minimum) {
-        areas_.push_back({std::move(shape), minimum});
+        // A non-finite DRVAL1 cannot rank a depth band.
+        if (std::isfinite(minimum)) {
+            areas_.push_back({std::move(shape), minimum, Prepared(nullptr, PreparedDeleter{context_})});
+        }
     }
 
     void hazard(GeosGeometry shape, std::size_t symbol) {
@@ -688,46 +691,64 @@ public:
         for (auto& area : areas_) {
             GEOSSTRtree_insert_r(context_, tree.get(), area.shape.get(), &area);
         }
+        std::vector<DepthArea*> candidates;
         for (const auto& hazard : hazards_) {
-            Query query{context_, hazard.shape.get(),
-                        GEOSGeomTypeId_r(context_, hazard.shape.get()) == GEOS_POINT, {}};
-            GEOSSTRtree_query_r(context_, tree.get(), hazard.shape.get(), intersect, &query);
-            if (query.deepest) {
+            candidates.clear();
+            GEOSSTRtree_query_r(context_, tree.get(), hazard.shape.get(), collect, &candidates);
+            // The deepest crossed band wins, so test the deepest candidates first
+            // and stop at the first area the hazard enters.
+            std::ranges::sort(candidates, std::ranges::greater{}, &DepthArea::minimum);
+            const bool is_point = GEOSGeomTypeId_r(context_, hazard.shape.get()) == GEOS_POINT;
+            for (auto* area : candidates) {
+                if (!crosses(*area, hazard.shape.get(), is_point)) {
+                    continue;
+                }
                 std::array<char, 64> decimal;
-                const auto result = std::to_chars(decimal.data(), decimal.data() + decimal.size(),
-                                                  *query.deepest);
+                const auto result = std::to_chars(decimal.data(), decimal.data() + decimal.size(), area->minimum);
                 if (result.ec == std::errc{}) {
                     points[hazard.symbol].attributes.emplace_back("SURROUNDING_DEPTH",
                         std::string(decimal.data(), result.ptr));
                 }
+                break;
             }
         }
     }
 
 private:
-    struct DepthArea { GeosGeometry shape; double minimum; };
-    struct Hazard { GeosGeometry shape; std::size_t symbol; };
-    struct Query {
+    struct PreparedDeleter {
         GEOSContextHandle_t context;
-        const GEOSGeometry* shape;
-        bool is_point;
-        std::optional<double> deepest;
+        void operator()(const GEOSPreparedGeometry* prepared) const {
+            GEOSPreparedGeom_destroy_r(context, prepared);
+        }
     };
+    using Prepared = std::unique_ptr<const GEOSPreparedGeometry, PreparedDeleter>;
+    struct DepthArea { GeosGeometry shape; double minimum; Prepared prepared; };
+    struct Hazard { GeosGeometry shape; std::size_t symbol; };
 
-    static void intersect(void* item, void* user) {
-        const auto& area = *static_cast<const DepthArea*>(item);
-        auto& query = *static_cast<Query*>(user);
-        if (query.deepest && area.minimum <= *query.deepest) {
-            return;
+    static void collect(void* item, void* user) {
+        static_cast<std::vector<DepthArea*>*>(user)->push_back(static_cast<DepthArea*>(item));
+    }
+
+    bool crosses(DepthArea& area, const GEOSGeometry* hazard, bool is_point) const {
+        if (!area.prepared) {
+            area.prepared.reset(GEOSPrepare_r(context_, area.shape.get()));
+        }
+        if (!area.prepared) {
+            return is_point ? GEOSCovers_r(context_, area.shape.get(), hazard) == 1
+                            : GEOSRelatePattern_r(context_, area.shape.get(), hazard, "T********") == 1;
+        }
+        if (is_point) {
+            return GEOSPreparedCovers_r(context_, area.prepared.get(), hazard) == 1;
         }
         // A non-point hazard must enter the area's interior. Merely touching
         // the boundary should not make it a hazard in a different depth band.
-        const char crosses = query.is_point
-            ? GEOSCovers_r(query.context, area.shape.get(), query.shape)
-            : GEOSRelatePattern_r(query.context, area.shape.get(), query.shape, "T********");
-        if (crosses == 1) {
-            query.deepest = area.minimum;
+        if (GEOSPreparedIntersects_r(context_, area.prepared.get(), hazard) != 1) {
+            return false;
         }
+        if (GEOSPreparedContainsProperly_r(context_, area.prepared.get(), hazard) == 1) {
+            return true;
+        }
+        return GEOSRelatePattern_r(context_, area.shape.get(), hazard, "T********") == 1;
     }
 
     GEOSContextHandle_t context_;
@@ -1974,7 +1995,7 @@ double effective_safety_contour(GDALDataset& dataset, double requested) {
 } // namespace
 
 EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout,
-                  const Chart1Patterns* patterns, const PortrayalSettings& settings) {
+                  const Chart1Patterns* patterns, const PortrayalSettings& settings, bool feature_info) {
     const auto cell_id = base_cell.stem().string();
     GDALAllRegister();
     const char* const drivers[] = {"S57", nullptr};
@@ -2062,7 +2083,9 @@ EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout,
                 const bool paper_isogon = settings.paper_isogonics && acronym == "MAGVAR" &&
                     geometry && geometry->getDimension() == 1 &&
                     std::abs(number(*feature, "VALMAG").value_or(181)) <= 180;
-                reader.inspect(cell_id, acronym, *feature, paper_isogon);
+                if (feature_info || paper_isogon) {
+                    reader.inspect(cell_id, acronym, *feature, paper_isogon);
+                }
                 if (!paper_isogon && (acronym != "M_QUAL" || data_quality)) {
                     reader.read(acronym, *feature);
                 }

@@ -105,6 +105,7 @@ The viewer and exporter accept the same settings. Depths are in metres. When the
 | `--symbols traditional\|simplified` | Set the aids-to-navigation symbol style. |
 | `--boundaries symbolized\|plain` | Set the boundary style. |
 | `--palette day\|dusk\|night` | Set the S-101 catalogue palette. |
+| `--prepare-catalogue` | Download the IHO catalogue once, compile its Lua rules, build the atlas for every palette, and exit. |
 
 Chart 1 defaults to traditional symbols, symbolized boundaries, four shades, an 8 m safety depth, and a 10 m safety contour. Geographic ENCs default to simplified symbols, plain boundaries, two shades, and a 30 m safety depth and safety contour.
 
@@ -145,6 +146,8 @@ For side-by-side review, pass `--reference-dir DIR` with reference PNGs named `p
 6. Cache GPU-ready geometry, symbol instances, and source feature details. The scene key includes the selected cells and updates, the portrayal settings, the chart-processing code, and the atlas checksum. A warm launch loads the compiled buffers and the atlas from disk. The renderer uploads them once, draws in up to three batches, and presents frames on demand.
 
 Sources, the atlas, and compiled scenes live under `$XDG_CACHE_HOME/chart-experiment2`, or `~/.cache/chart-experiment2` if the variable is unset. Use `--cache-dir DIR` to move them. After the first run, `--offline` reuses local assets, and `--prepare-only` works without a desktop session. The chart and portrayal assets are downloaded from their publishers at run time.
+
+The portrayal catalogue is downloaded only once. The first run verifies the ZIP and stores its Lua rules, line styles, fills, and color tables in a prepared file next to the atlas. The rules are stored as Lua bytecode for the installed Lua library. Later runs read that file and the atlas, so they neither go online for portrayal nor reopen the ZIP. A Lua library upgrade recompiles the bytecode from the stored sources. Run `chart-experiment2 --prepare-catalogue` once to download the catalogue, compile the rules, and build the day, dusk, and night atlases ahead of time. After that, portrayal works offline in every palette.
 
 ## Portrayal coverage
 

@@ -83,6 +83,7 @@ struct Options {
     bool refresh{};
     bool offline{};
     bool prepare_only{};
+    bool prepare_catalogue{};
     bool list_panels{};
     bool pdf_tables{};
     bool help{};
@@ -106,6 +107,9 @@ Options
   --offline             Use previously downloaded archives
   --refresh             Retrieve a fresh copy of the selected remote chart
   --prepare-only        Build or check the cache without opening a window
+  --prepare-catalogue   Download the IHO portrayal catalogue once, compile its Lua
+                        rules and build the atlas of every palette, then exit.
+                        Later runs need no network access for portrayal.
   --pdf FILE            Export the selected chart as a vector PDF and exit
   --pdf-scale N         Export at 1:N scale, for example 14000 for a Chart 1 detail
   --pdf-layout MODE     chart (default), paper (chart with compass and datum notes),
@@ -280,6 +284,8 @@ Options parse_options(int argc, char** argv) {
             options.refresh = true;
         } else if (arg == "--prepare-only") {
             options.prepare_only = true;
+        } else if (arg == "--prepare-catalogue") {
+            options.prepare_catalogue = true;
         } else if (arg == "--pdf") {
             options.pdf = value();
         } else if (arg == "--pdf-layout") {
@@ -379,6 +385,11 @@ Options parse_options(int argc, char** argv) {
         (!options.pdf.empty() || options.prepare_only || options.list_panels || options.frames != 0)) {
         throw std::invalid_argument("--feature-info is mutually exclusive with --pdf, --prepare-only, --list-panels and --frames");
     }
+    if (options.prepare_catalogue && (source_set || !options.pdf.empty() || options.prepare_only ||
+                                      options.list_panels || options.frames != 0 || !options.feature_info.empty())) {
+        throw std::invalid_argument("--prepare-catalogue takes no chart source and is mutually exclusive with "
+                                    "--pdf, --prepare-only, --list-panels, --frames and --feature-info");
+    }
     if (!options.help && options.cache.empty() && options.pdf_layout != Options::PdfLayout::furniture_reference) {
         options.cache = default_cache_directory();
     }
@@ -447,6 +458,14 @@ int run(const Options& options) {
         std::cout << usage;
         return 0;
     }
+    if (options.prepare_catalogue) {
+        const auto started = std::chrono::steady_clock::now();
+        const auto built = prepare_portrayal_catalogue(options.cache / "portrayal", options.catalogue, options.offline);
+        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        std::cout << "Portrayal catalogue prepared in " << (options.cache / "portrayal").string() << " ("
+                  << built << " atlas(es) built, " << elapsed << " s)\n";
+        return 0;
+    }
     if (options.pdf_layout == Options::PdfLayout::furniture_reference) {
         export_pdf_furniture_reference(options.pdf);
         std::cout << "Wrote vector PDF " << options.pdf.string() << '\n';
@@ -477,7 +496,7 @@ int run(const Options& options) {
         scene = std::move(*cached);
     } else {
         std::cout << "Scene cache miss " << id << '\n';
-        auto patterns = read_chart1_patterns(atlas.catalogue, settings);
+        auto patterns = read_chart1_patterns(atlas, settings);
         patterns.palette = atlas.colors;
         patterns.symbol_atlas = &atlas;
         auto enc = full_chart1 ? read_chart1(cells, &patterns, settings) : read_enc(cells.front(), nullptr, &patterns, settings);
