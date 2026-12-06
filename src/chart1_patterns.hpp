@@ -13,6 +13,7 @@ namespace chart {
 
 class S101GeometryPortrayal;
 struct PortrayalAtlas;
+struct PreparedCatalogue;
 
 struct Chart1Dash {
     double start;
@@ -49,5 +50,9 @@ struct Chart1Patterns {
 };
 
 Chart1Patterns read_chart1_patterns(const std::filesystem::path& catalogue, const PortrayalSettings& settings);
+// Prefer these: they reuse the catalogue the atlas was loaded with.
+Chart1Patterns read_chart1_patterns(const PortrayalAtlas& atlas, const PortrayalSettings& settings);
+Chart1Patterns read_chart1_patterns(std::shared_ptr<const PreparedCatalogue> catalogue,
+                                    const PortrayalSettings& settings);
 
 } // namespace chart

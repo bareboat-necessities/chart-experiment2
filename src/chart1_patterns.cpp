@@ -8,7 +8,9 @@
 
 #include <charconv>
 #include <cmath>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 
@@ -83,12 +85,14 @@ Chart1Stroke read_stroke(const xmlNode* element) {
     return stroke;
 }
 
-} // namespace
+struct ParsedPatterns {
+    std::unordered_map<std::string, std::vector<Chart1Stroke>> lines;
+    std::unordered_map<std::string, Chart1Fill> fills;
+};
 
-Chart1Patterns read_chart1_patterns(const std::filesystem::path& catalogue, const PortrayalSettings& settings) {
-    Chart1Patterns result;
-    const auto entries = load_catalogue_chart1_patterns(catalogue);
-    for (const auto& [asset, xml] : entries) {
+ParsedPatterns parse_patterns(const PreparedCatalogue& catalogue) {
+    ParsedPatterns result;
+    for (const auto& [asset, xml] : catalogue.patterns) {
         const auto name = std::filesystem::path(asset).stem().string();
         const Document document(xmlReadMemory(xml.data(), static_cast<int>(xml.size()), name.c_str(),
                                               nullptr, XML_PARSE_NONET), xmlFreeDoc);
@@ -125,8 +129,42 @@ Chart1Patterns read_chart1_patterns(const std::filesystem::path& catalogue, cons
             throw std::runtime_error("Unexpected IHO Chart 1 portrayal definition " + name);
         }
     }
-    result.geometry_portrayal = std::make_shared<S101GeometryPortrayal>(catalogue, settings);
     return result;
+}
+
+// The definitions do not depend on the settings: parse them once per catalogue.
+std::shared_ptr<const ParsedPatterns> parsed_patterns(const std::shared_ptr<const PreparedCatalogue>& catalogue) {
+    static std::mutex mutex;
+    static std::map<const PreparedCatalogue*, std::shared_ptr<const ParsedPatterns>> parsed;
+    {
+        const std::scoped_lock lock(mutex);
+        if (const auto found = parsed.find(catalogue.get()); found != parsed.end()) {
+            return found->second;
+        }
+    }
+    auto patterns = std::make_shared<const ParsedPatterns>(parse_patterns(*catalogue));
+    const std::scoped_lock lock(mutex);
+    return parsed.emplace(catalogue.get(), std::move(patterns)).first->second;
+}
+
+} // namespace
+
+Chart1Patterns read_chart1_patterns(std::shared_ptr<const PreparedCatalogue> catalogue,
+                                    const PortrayalSettings& settings) {
+    const auto parsed = parsed_patterns(catalogue);
+    Chart1Patterns result;
+    result.lines = parsed->lines;
+    result.fills = parsed->fills;
+    result.geometry_portrayal = std::make_shared<S101GeometryPortrayal>(std::move(catalogue), settings);
+    return result;
+}
+
+Chart1Patterns read_chart1_patterns(const std::filesystem::path& catalogue, const PortrayalSettings& settings) {
+    return read_chart1_patterns(prepared_catalogue(catalogue), settings);
+}
+
+Chart1Patterns read_chart1_patterns(const PortrayalAtlas& atlas, const PortrayalSettings& settings) {
+    return read_chart1_patterns(atlas.prepared ? atlas.prepared : prepared_catalogue(atlas.catalogue), settings);
 }
 
 } // namespace chart

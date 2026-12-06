@@ -24,7 +24,9 @@ struct EncCellLayout {
 };
 
 // Read a single S-57 base cell and its numbered updates in the same directory.
+// Without feature_info, EncScene::features stays empty, which saves projecting
+// and serialising every feature when no feature query will be made.
 EncScene read_enc(const std::filesystem::path& base_cell, EncCellLayout* layout,
-                  const Chart1Patterns* patterns, const PortrayalSettings& settings);
+                  const Chart1Patterns* patterns, const PortrayalSettings& settings, bool feature_info = true);
 
 } // namespace chart

@@ -30,10 +30,15 @@ struct AtlasSymbol {
     float advance{};
 };
 
+struct PreparedCatalogue;
+
 struct PortrayalAtlas {
     AtlasImage image;
     std::unordered_map<std::string, AtlasSymbol> symbols;
     std::filesystem::path catalogue;
+    // Set when the atlas came from load_portrayal_atlas: the extracted catalogue
+    // files and compiled rules, so portrayal never reopens the ZIP.
+    std::shared_ptr<const PreparedCatalogue> prepared;
     std::string digest;
     bool cache_hit{};
     ChartPalette palette{ChartPalette::day};
@@ -48,13 +53,24 @@ struct MappingStats {
     std::size_t sounding_labels{};
 };
 
+// Load the symbol atlas of a palette. The first run downloads the pinned IHO
+// catalogue (unless a local copy is given), verifies it, and caches the
+// extracted rules, compiled Lua bytecode and atlas. Later runs read only those
+// caches: they neither go online nor reopen the catalogue ZIP.
 PortrayalAtlas load_portrayal_atlas(const std::filesystem::path& cache_directory,
                                     const std::filesystem::path& local_catalogue = {},
                                     bool offline = false, ChartPalette palette = ChartPalette::day);
 
+// Download and prepare everything portrayal needs, for every palette, so that
+// later runs can work offline from the cache alone. Returns the number of
+// atlases built (the rest were already cached).
+int prepare_portrayal_catalogue(const std::filesystem::path& cache_directory,
+                                const std::filesystem::path& local_catalogue = {}, bool offline = false);
+
 class S101GeometryPortrayal {
 public:
     S101GeometryPortrayal(const std::filesystem::path& catalogue, const PortrayalSettings& settings);
+    S101GeometryPortrayal(std::shared_ptr<const PreparedCatalogue> catalogue, const PortrayalSettings& settings);
     ~S101GeometryPortrayal();
 
     void set_safety_contour(double depth);

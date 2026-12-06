@@ -17,12 +17,15 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numbers>
 #include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace chart {
@@ -583,6 +586,58 @@ void load_script(lua_State* state, std::string_view buffer, const char* name) {
     }
 }
 
+using LuaState = std::unique_ptr<lua_State, decltype(&lua_close)>;
+
+LuaState new_lua_state() {
+    LuaState state(luaL_newstate(), &lua_close);
+    if (!state) {
+        throw std::runtime_error("Cannot initialize Lua portrayal");
+    }
+    return state;
+}
+
+int append_bytecode(lua_State*, const void* data, std::size_t size, void* output) {
+    static_cast<std::string*>(output)->append(static_cast<const char*>(data), size);
+    return 0;
+}
+
+std::string compile_rule(lua_State* state, std::string_view source, const std::string& name) {
+    const int top = lua_gettop(state);
+    load_script(state, source, name.c_str());
+    std::string bytecode;
+    // Keep debug information so rule errors still name their file and line.
+    const int status = lua_dump(state, append_bytecode, &bytecode, 0);
+    lua_settop(state, top);
+    if (status != 0 || bytecode.empty()) {
+        throw std::runtime_error("Cannot compile IHO rule " + name);
+    }
+    return bytecode;
+}
+
+// Finds a rule module for require(): bytecode when this Lua library accepts it,
+// otherwise the source. Modules compile only when a feature first needs them.
+int catalogue_searcher(lua_State* state) {
+    const auto* catalogue = static_cast<const PreparedCatalogue*>(lua_touserdata(state, lua_upvalueindex(1)));
+    std::size_t size = 0;
+    const char* requested = luaL_checklstring(state, 1, &size);
+    const std::string name(requested, size);
+    if (const auto code = catalogue->bytecode.find(name); code != catalogue->bytecode.end() &&
+        luaL_loadbufferx(state, code->second.data(), code->second.size(), name.c_str(), "b") == LUA_OK) {
+        lua_pushvalue(state, 1);
+        return 2;
+    }
+    lua_settop(state, 1);
+    if (const auto source = catalogue->rules.find(name); source != catalogue->rules.end()) {
+        if (luaL_loadbufferx(state, source->second.data(), source->second.size(), name.c_str(), "t") != LUA_OK) {
+            return lua_error(state);
+        }
+        lua_pushvalue(state, 1);
+        return 2;
+    }
+    lua_pushfstring(state, "\n\tno IHO catalogue rule '%s'", requested);
+    return 1;
+}
+
 void push_scaled(lua_State* state, double value, int digits = 3) {
     if (!std::isfinite(value) || std::abs(value) > 1.0e8) {
         lua_pushnil(state);
@@ -1022,12 +1077,8 @@ void push_feature(lua_State* state, const EncPoint& point, const char* rule, std
 
 class Rules {
 public:
-    Rules(const std::filesystem::path& catalogue, const PortrayalSettings& settings)
-        : state_(luaL_newstate(), &lua_close), safety_contour_(settings.safety_contour),
-          deep_contour_(settings.deep_contour), chart_one_(settings.chart_one), date_range_(settings.date_range) {
-        if (!state_) {
-            throw std::runtime_error("Cannot initialize Lua portrayal");
-        }
+    Rules(std::shared_ptr<const PreparedCatalogue> catalogue, const PortrayalSettings& settings)
+        : catalogue_(std::move(catalogue)), state_(new_lua_state()) {
         auto* state = state_.get();
         luaL_openlibs(state);
         for (const auto library : {"io", "os", "debug", "dofile", "loadfile", "load"}) {
@@ -1035,17 +1086,16 @@ public:
             lua_setglobal(state, library);
         }
 
+        // Keep the preload searcher and replace the file and C searchers with
+        // one that reads only the prepared catalogue.
         lua_getglobal(state, "package");
         lua_getfield(state, -1, "searchers");
-        for (int i = 2; i <= 4; ++i) {
+        lua_pushlightuserdata(state, const_cast<PreparedCatalogue*>(catalogue_.get()));
+        lua_pushcclosure(state, catalogue_searcher, 1);
+        lua_seti(state, -2, 2);
+        for (int i = 3; i <= 4; ++i) {
             lua_pushnil(state);
             lua_seti(state, -2, i);
-        }
-        lua_pop(state, 1);
-        lua_getfield(state, -1, "preload");
-        for (const auto& [name, script] : load_catalogue_rules(catalogue)) {
-            load_script(state, script, name.c_str());
-            lua_setfield(state, -2, name.c_str());
         }
         lua_pop(state, 2);
 
@@ -1053,7 +1103,30 @@ public:
         call(state, 0, 0);
         load_module("S100Scripting");
         load_module("SNDFRM04");
+        configure(settings);
+    }
 
+    Rules(const std::filesystem::path& catalogue, const PortrayalSettings& settings)
+        : Rules(prepared_catalogue(catalogue), settings) {}
+
+    ~Rules() = default;
+    Rules(const Rules&) = delete;
+    Rules& operator=(const Rules&) = delete;
+
+    [[nodiscard]] const PreparedCatalogue* catalogue() const { return catalogue_.get(); }
+
+    // Give the state a fresh context for another cell or settings. The loaded
+    // rule modules hold no per-feature state, so they are kept.
+    void configure(const PortrayalSettings& settings) {
+        auto* state = state_.get();
+        safety_contour_ = settings.safety_contour;
+        deep_contour_ = settings.deep_contour;
+        chart_one_ = settings.chart_one;
+        date_range_ = settings.date_range;
+        soundings_.clear();
+        if (context_ != LUA_NOREF) {
+            luaL_unref(state, LUA_REGISTRYINDEX, context_);
+        }
         lua_createtable(state, 0, 11);
         const auto context = lua_absindex(state, -1);
         scale_field(state, context, "SafetyDepth", settings.safety_depth);
@@ -1089,6 +1162,7 @@ public:
         scale_field(state, context, "SafetyContour", depth);
         scale_field(state, context, "DeepContour", std::max(deep_contour_, depth));
         safety_contour_ = depth;
+        soundings_.clear();
     }
 
     void point(const EncPoint& point, const char* module, std::optional<int> topmark, int primitive,
@@ -1146,31 +1220,69 @@ public:
         if (!std::isfinite(depth) || std::abs(depth) >= 100'000.0F) {
             return;
         }
-        auto* state = state_.get();
-        const LuaStack frame(state);
-        lua_getglobal(state, "ChartViewerSounding");
-        lua_pushinteger(state, std::llround(static_cast<double>(depth) * 10.0));
-        lua_rawgeti(state, LUA_REGISTRYINDEX, context_);
-        push_list_mask(state, sounding.vertical_quality);
         std::uint32_t techniques{};
         for (auto raw = sounding.vertical_technique; raw; raw &= raw - 1) {
             techniques |= std::uint32_t{1} << vertical_technique(std::countr_zero(raw));
         }
-        push_list_mask(state, techniques);
-        push_list_mask(state, sounding.status);
-        call(state, 5, 2);
-        const auto offset = static_cast<float>(lua_tonumber(state, -1));
-        lua_pop(state, 1);
-        for (std::size_t index = 1; index <= lua_rawlen(state, -1); ++index) {
-            lua_geti(state, -1, static_cast<lua_Integer>(index));
-            if (const auto* symbol = lua_tostring(state, -1)) {
-                emit(symbol, offset);
-            }
-            lua_pop(state, 1);
+        // The rule depends only on these values and the context, and a cell
+        // repeats them many times, so each distinct sounding runs Lua once.
+        const SoundingKey key{std::llround(static_cast<double>(depth) * 10.0), sounding.vertical_quality,
+                              techniques, sounding.status};
+        auto found = soundings_.find(key);
+        if (found == soundings_.end()) {
+            found = soundings_.emplace(key, evaluate_sounding(key)).first;
+        }
+        for (const auto& symbol : found->second.symbols) {
+            emit(symbol.c_str(), found->second.offset);
         }
     }
 
 private:
+    struct SoundingKey {
+        long long depth;
+        std::uint32_t quality;
+        std::uint32_t techniques;
+        std::uint32_t status;
+
+        bool operator==(const SoundingKey&) const = default;
+    };
+    struct SoundingKeyHash {
+        std::size_t operator()(const SoundingKey& key) const {
+            auto hash = std::hash<long long>{}(key.depth);
+            for (const auto value : {key.quality, key.techniques, key.status}) {
+                hash = hash * 1'000'003U ^ value;
+            }
+            return hash;
+        }
+    };
+    struct SoundingSymbols {
+        std::vector<std::string> symbols;
+        float offset{};
+    };
+
+    SoundingSymbols evaluate_sounding(const SoundingKey& key) {
+        auto* state = state_.get();
+        const LuaStack frame(state);
+        lua_getglobal(state, "ChartViewerSounding");
+        lua_pushinteger(state, key.depth);
+        lua_rawgeti(state, LUA_REGISTRYINDEX, context_);
+        push_list_mask(state, key.quality);
+        push_list_mask(state, key.techniques);
+        push_list_mask(state, key.status);
+        call(state, 5, 2);
+        SoundingSymbols result;
+        result.offset = static_cast<float>(lua_tonumber(state, -1));
+        lua_pop(state, 1);
+        for (std::size_t index = 1; index <= lua_rawlen(state, -1); ++index) {
+            lua_geti(state, -1, static_cast<lua_Integer>(index));
+            if (const auto* symbol = lua_tostring(state, -1)) {
+                result.symbols.emplace_back(symbol);
+            }
+            lua_pop(state, 1);
+        }
+        return result;
+    }
+
     void load_module(const std::string& name) {
         if (loaded_.contains(name)) {
             return;
@@ -1182,14 +1294,65 @@ private:
         loaded_.insert(name);
     }
 
-    std::unique_ptr<lua_State, decltype(&lua_close)> state_;
+    std::shared_ptr<const PreparedCatalogue> catalogue_;
+    LuaState state_;
     double safety_contour_{};
     double deep_contour_{};
     bool chart_one_{};
     std::optional<PortrayalDateRange> date_range_;
     std::unordered_set<std::string> loaded_;
-    int context_{};
+    int context_{LUA_NOREF};
+    std::unordered_map<SoundingKey, SoundingSymbols, SoundingKeyHash> soundings_;
 };
+
+// Lua states outlive the cells they portray: each compile borrows a configured
+// state and returns it, so rule modules load once per state, not once per cell.
+class RulesPool {
+public:
+    struct Return {
+        void operator()(Rules* rules) const { instance().release(std::unique_ptr<Rules>(rules)); }
+    };
+    using Lease = std::unique_ptr<Rules, Return>;
+
+    static Lease acquire(const std::shared_ptr<const PreparedCatalogue>& catalogue,
+                         const PortrayalSettings& settings) {
+        auto& pool = instance();
+        {
+            const std::scoped_lock lock(pool.mutex_);
+            const auto idle = std::ranges::find(pool.idle_, catalogue.get(), &Rules::catalogue);
+            if (idle != pool.idle_.end()) {
+                auto rules = std::move(*idle);
+                pool.idle_.erase(idle);
+                Lease lease(rules.release());
+                lease->configure(settings);
+                return lease;
+            }
+        }
+        return Lease(new Rules(catalogue, settings));
+    }
+
+private:
+    static RulesPool& instance() {
+        // Never destroyed, so leases returned during exit stay valid.
+        static auto* pool = new RulesPool;
+        return *pool;
+    }
+
+    void release(std::unique_ptr<Rules> rules) {
+        const std::scoped_lock lock(mutex_);
+        const auto limit = std::max<std::size_t>(4, 2 * std::thread::hardware_concurrency());
+        if (idle_.size() < limit) {
+            idle_.push_back(std::move(rules));
+        }
+    }
+
+    std::mutex mutex_;
+    std::vector<std::unique_ptr<Rules>> idle_;
+};
+
+std::shared_ptr<const PreparedCatalogue> prepared_for(const PortrayalAtlas& atlas) {
+    return atlas.prepared ? atlas.prepared : prepared_catalogue(atlas.catalogue);
+}
 
 constexpr float rad_per_degree = std::numbers::pi_v<float> / 180.0F;
 
@@ -2075,23 +2238,56 @@ std::vector<std::string> recommended_track_area(const EncPoint& feature, bool pl
 
 } // namespace
 
-struct S101GeometryPortrayal::Implementation {
-    Implementation(const std::filesystem::path& catalogue, const PortrayalSettings& settings)
-        : rules(catalogue, settings), plain_boundaries(settings.plain_boundaries) {}
+std::unordered_map<std::string, std::string> compile_catalogue_rules(
+    const std::unordered_map<std::string, std::string>& rules) {
+    const auto state = new_lua_state();
+    std::unordered_map<std::string, std::string> bytecode;
+    bytecode.reserve(rules.size());
+    for (const auto& [name, source] : rules) {
+        bytecode.emplace(name, compile_rule(state.get(), source, name));
+    }
+    return bytecode;
+}
 
-    Rules rules;
+std::string catalogue_bytecode_tag() {
+    return std::string(LUA_RELEASE) + " integer " + std::to_string(sizeof(lua_Integer)) + " number " +
+           std::to_string(sizeof(lua_Number)) + " instruction " + std::to_string(sizeof(std::uint32_t));
+}
+
+bool catalogue_bytecode_current(const PreparedCatalogue& catalogue) {
+    // The header names the release the program was built with, but the shared
+    // library can be upgraded alone. Recompile one module as a canary.
+    constexpr auto canary = "S100Scripting";
+    const auto source = catalogue.rules.find(canary);
+    const auto stored = catalogue.bytecode.find(canary);
+    if (source == catalogue.rules.end() || stored == catalogue.bytecode.end()) {
+        return false;
+    }
+    const auto state = new_lua_state();
+    return compile_rule(state.get(), source->second, canary) == stored->second;
+}
+
+struct S101GeometryPortrayal::Implementation {
+    Implementation(std::shared_ptr<const PreparedCatalogue> catalogue, const PortrayalSettings& settings)
+        : rules(RulesPool::acquire(catalogue, settings)), plain_boundaries(settings.plain_boundaries) {}
+
+    RulesPool::Lease rules;
     bool plain_boundaries;
     std::unordered_set<std::string> diagnosed;
 };
 
 S101GeometryPortrayal::S101GeometryPortrayal(const std::filesystem::path& catalogue,
                                            const PortrayalSettings& settings)
-    : implementation_(std::make_unique<Implementation>(catalogue, settings)) {}
+    : implementation_(std::make_unique<Implementation>(prepared_catalogue(catalogue), settings)) {}
+
+S101GeometryPortrayal::S101GeometryPortrayal(std::shared_ptr<const PreparedCatalogue> catalogue,
+                                           const PortrayalSettings& settings)
+    : implementation_(std::make_unique<Implementation>(std::move(catalogue), settings)) {}
 
 S101GeometryPortrayal::~S101GeometryPortrayal() = default;
 
 void S101GeometryPortrayal::set_safety_contour(double depth) {
-    implementation_->rules.set_safety_contour(depth);
+    implementation_->rules->set_safety_contour(depth);
 }
 
 std::vector<std::string> S101GeometryPortrayal::commands(const EncPoint& feature, int primitive) {
@@ -2128,14 +2324,14 @@ std::vector<std::string> S101GeometryPortrayal::commands(const EncPoint& feature
             }
         }
         if (span && !get(feature, "OBJNAM").empty()) {
-            implementation_->rules.point(feature, module, std::nullopt, primitive, 0,
+            implementation_->rules->point(feature, module, std::nullopt, primitive, 0,
                 [&](std::string_view instruction) {
                     if (instruction.starts_with("LocalOffset:")) {
                         add_instruction(instruction);
                     }
                 }, add_text);
         }
-        implementation_->rules.point(feature, span ? span : module, std::nullopt, primitive, 0,
+        implementation_->rules->point(feature, span ? span : module, std::nullopt, primitive, 0,
                                      add_instruction, add_text);
     } catch (const std::runtime_error& error) {
         if (implementation_->diagnosed.insert(module).second) {
@@ -2205,7 +2401,8 @@ PointNames point_names(std::span<const EncPoint> points) {
 
 MappingStats portray(EncScene& scene, const PortrayalAtlas& atlas,
                      std::vector<SymbolInstance>& symbols, const PortrayalSettings& settings, bool chart1) {
-    Rules rules(atlas.catalogue, settings);
+    const auto lease = RulesPool::acquire(prepared_for(atlas), settings);
+    auto& rules = *lease;
     SymbolOutput output{atlas, {}, {}, {}};
     const TopmarkAssociations topmarks(scene.points);
     const auto light_sectors = sector_groups(scene.points);
